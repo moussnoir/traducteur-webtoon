@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      2.0.0
+// @version      2.1.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -29,8 +29,8 @@
   const REFLEXION = { 'gemini-3.6-flash': 'minimal', 'gemini-3.5-flash-lite': 'minimal', 'gemini-3.1-flash-lite': 'minimal', 'gemini-3.8-flash': 'low' };
   let MODELES = Object.keys(REFLEXION);
   const DELAI_IA = 25000, DELAI_IMAGE = 25000;
-  const HAUTEUR_PREMIER = 3000; // premier lot plus petit : résultat visible plus vite
-  const HAUTEUR_LOT = 5000;   // hauteur max d'images envoyées par requête
+  const HAUTEUR_PREMIER = 2000; // premier lot plus petit : résultat visible plus vite
+  const HAUTEUR_LOT = 4000;   // hauteur max d'images envoyées par requête
   const LARGEUR_MAX = 1000;
   const EN_PARALLELE = 3;     // groupes traduits en même temps
   const AVANCE_ECRANS = 12;   // écrans traduits en avance pendant la lecture
@@ -207,37 +207,85 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     const e = new Error(derniere); e.attendre = minute; throw e;
   }
 
-  // ---------- Repérage local du texte ----------
-  // Maximum glissant en temps constant (van Herk), horizontal puis vertical.
-  function dilater(src, w, h, r) {
-    const k = 2 * r + 1, passe = (a, n, m, pasN, pasM) => {
-      const out = new Float32Array(a.length), L = n + 2 * r, g = new Float32Array(L), d = new Float32Array(L);
-      for (let j = 0; j < m; j++) {
-        const o = j * pasM, v = i => (i < r || i >= n + r ? -1e9 : a[o + (i - r) * pasN]);
-        for (let i = 0; i < L; i++) { const x = v(i); g[i] = i % k ? Math.max(g[i - 1], x) : x; }
-        for (let i = L - 1; i >= 0; i--) { const x = v(i); d[i] = i === L - 1 || (i + 1) % k === 0 ? x : Math.max(d[i + 1], x); }
-        for (let i = 0; i < n; i++) out[o + i * pasN] = Math.max(d[i], g[i + 2 * r]);
+  // ---------- Outils de calcul (utilisés aussi en arrière-plan) ----------
+  // Maximum (ou minimum) glissant de rayon r, en temps constant par pixel (van Herk).
+  function glisser(src, w, h, r, mini) {
+    const T = src.constructor, k = 2 * r + 1, tmp = new T(w * h), out = new T(w * h);
+    const vide = mini ? 255 : 0, L = w + 2 * r, a = new T(L).fill(vide), g = new T(L), d = new T(L);
+    for (let y = 0, o = 0; y < h; y++, o += w) {
+      for (let x = 0; x < w; x++) a[x + r] = src[o + x];
+      if (mini) {
+        for (let i = 0, c = 0; i < L; i++) { const v = a[i]; if (c === 0) g[i] = v; else { const p = g[i - 1]; g[i] = p < v ? p : v; } if (++c === k) c = 0; }
+        for (let i = L - 1; i >= 0; i--) { const v = a[i]; if (i === L - 1 || (i + 1) % k === 0) d[i] = v; else { const p = d[i + 1]; d[i] = p < v ? p : v; } }
+        for (let x = 0; x < w; x++) { const p = d[x], q = g[x + 2 * r]; tmp[o + x] = p < q ? p : q; }
+      } else {
+        for (let i = 0, c = 0; i < L; i++) { const v = a[i]; if (c === 0) g[i] = v; else { const p = g[i - 1]; g[i] = p > v ? p : v; } if (++c === k) c = 0; }
+        for (let i = L - 1; i >= 0; i--) { const v = a[i]; if (i === L - 1 || (i + 1) % k === 0) d[i] = v; else { const p = d[i + 1]; d[i] = p > v ? p : v; } }
+        for (let x = 0; x < w; x++) { const p = d[x], q = g[x + 2 * r]; tmp[o + x] = p > q ? p : q; }
       }
-      return out;
-    };
-    return passe(passe(src, w, h, 1, w), h, w, w, 1);
+    }
+    // vertical, ligne par ligne : G = cumul depuis le haut du bloc, D = cumul depuis le bas
+    const M = h + 2 * r, G = new T(w * k), D = new T(w * (k + 1)), H2 = Math.ceil(M / k);
+    const lig = i => (i < r || i >= h + r ? -1 : (i - r) * w);
+    for (let b = 0; b < H2; b++) {
+      const deb = b * k, fin = Math.min(M, deb + k);
+      // D du bloc courant
+      for (let i = fin - 1; i >= deb; i--) {
+        const o = lig(i), q = (i - deb) * w, p = q + w, bas = i === fin - 1;
+        for (let x = 0; x < w; x++) { const v = o < 0 ? vide : tmp[o + x]; if (bas) D[q + x] = v; else { const z = D[p + x]; D[q + x] = mini ? (z < v ? z : v) : (z > v ? z : v); } }
+      }
+      // G du bloc suivant
+      const d2 = deb + k, f2 = Math.min(M, d2 + k);
+      for (let i = d2; i < f2; i++) {
+        const o = lig(i), q = (i - d2) * w, p = q - w, haut = i === d2;
+        for (let x = 0; x < w; x++) { const v = o < 0 ? vide : tmp[o + x]; if (haut) G[q + x] = v; else { const z = G[p + x]; G[q + x] = mini ? (z < v ? z : v) : (z > v ? z : v); } }
+      }
+      for (let i = deb; i < fin && i < h; i++) { // fenêtre [i, i + 2r]
+        const qd = (i - deb) * w, qg = (i + 2 * r - d2) * w, o = i * w, seul = i === deb;
+        if (seul) for (let x = 0; x < w; x++) out[o + x] = D[qd + x];
+        else for (let x = 0; x < w; x++) { const p = D[qd + x], q = G[qg + x]; out[o + x] = mini ? (p < q ? p : q) : (p > q ? p : q); }
+      }
+    }
+    return out;
   }
-  const oppose = a => { const o = new Float32Array(a.length); for (let i = 0; i < a.length; i++) o[i] = -a[i]; return o; };
 
+  // Groupes de pixels qui se touchent.
+  function morceaux(m, w, h, lum, sansLab) {
+    const lab = new Int32Array(w * h), out = [], pile = new Int32Array(w * h);
+    for (let s = 0, S = w * h; s < S; s++) {
+      if (m[s] === 0 || lab[s] !== 0) continue;
+      const id = out.length + 1;
+      let n = 0, som = 0, x0 = w, y0 = h, x1 = 0, y1 = 0, p = 0; pile[p++] = s; lab[s] = id;
+      while (p > 0) {
+        const i = pile[--p], y = (i / w) | 0, x = i - y * w;
+        n++; som += lum[i]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        const g = x > 0 ? -1 : 0, d = x < w - 1 ? 1 : 0;
+        for (let dy = y > 0 ? -w : 0, f = y < h - 1 ? w : 0; dy <= f; dy += w) for (let dx = g; dx <= d; dx++) {
+          const j = i + dy + dx; if (m[j] !== 0 && lab[j] === 0) { lab[j] = id; pile[p++] = j; }
+        }
+      }
+      out.push({ id, n, s: som, x0, y0, x1, y1 });
+    }
+    return { lab, out };
+  }
+
+  // ---------- Repérage local du texte ----------
   function mediane(t) { if (!t.length) return 0; const s = [...t].sort((a, b) => a - b); return s[s.length >> 1]; }
 
   // Renvoie les blocs de texte de la bande : { x0, y0, x1, y1, sens (-1 foncé, 1 clair), uni, hl }
-  function reperer(L) {
-    const { W, H, d } = L, ech = W / 720, lum = new Float32Array(W * H);
-    for (let i = 0, j = 0; i < lum.length; i++, j += 4) lum[i] = d[j] * 0.3 + d[j + 1] * 0.59 + d[j + 2] * 0.11;
+  function reperer(d, W, H) {
+    const ech = W / 720, lum = new Uint8Array(W * H);
+    for (let i = 0, j = 0; i < lum.length; i++, j += 4) lum[i] = (d[j] * 77 + d[j + 1] * 151 + d[j + 2] * 28) >> 8;
     const r = Math.round(9 * ech), blocs = [];
     for (const sens of [-1, 1]) {
-      const a = sens < 0 ? lum : oppose(lum);
-      const ferme = oppose(dilater(oppose(dilater(a, W, H, r)), W, H, r));
+      // relief = écart entre un pixel et son voisinage lissé : fort sur les traits fins
+      const lisse = sens < 0 ? glisser(glisser(lum, W, H, r, false), W, H, r, true) : glisser(glisser(lum, W, H, r, true), W, H, r, false);
+      const relief = lisse;
+      for (let i = 0; i < relief.length; i++) relief[i] = sens < 0 ? relief[i] - lum[i] : lum[i] - relief[i];
       // seuil bas pour les textes fins, seuil haut pour détacher les lettres d'un décor chargé
       for (const seuil of [45, 95]) {
       const m = new Uint8Array(W * H);
-      for (let i = 0; i < m.length; i++) if (ferme[i] - a[i] > seuil) m[i] = 1;
+      for (let i = 0; i < m.length; i++) if (relief[i] > seuil) m[i] = 1;
       const { out } = morceaux(m, W, H, lum);
       const c = out.filter(c => {
         c.h = c.y1 - c.y0 + 1; c.w = c.x1 - c.x0 + 1; c.g = c.s / c.n;
@@ -278,10 +326,13 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
         const hs = cs.map(p => p.h); b.hl = mediane(hs.filter(v => v > mediane(hs) * 0.6)); b.n = cs.length;
         if (cs.length < 3 || b.x1 - b.x0 < b.hl * 1.3) continue;
         // fond : pixels du cadre élargi qui ne sont pas des lettres
-        const p = Math.round(b.hl * 0.6), f = [];
-        for (let y = Math.max(0, b.y0 - p); y <= Math.min(H - 1, b.y1 + p); y += 2) for (let x = Math.max(0, b.x0 - p); x <= Math.min(W - 1, b.x1 + p); x += 2) if (ferme[y * W + x] - a[y * W + x] < 12) f.push(lum[y * W + x]);
-        const med = mediane(f); b.fond = med;
-        b.lisse = f.filter(v => Math.abs(v - med) < 22).length / (f.length || 1);
+        const p = Math.round(b.hl * 0.6), hist = new Uint32Array(256); let nf = 0;
+        const ax = Math.max(0, b.x0 - p), bx = Math.min(W - 1, b.x1 + p), ay = Math.max(0, b.y0 - p), by = Math.min(H - 1, b.y1 + p);
+        const pasF = Math.max(2, Math.round(Math.sqrt((bx - ax) * (by - ay) / 5000)));
+        for (let y = ay; y <= by; y += pasF) for (let x = ax; x <= bx; x += pasF) { const i = y * W + x; if (relief[i] < 12) { hist[lum[i]]++; nf++; } }
+        let med = 0; for (let t = 0; med < 255; med++) { t += hist[med]; if (t * 2 >= nf) break; }
+        let pres = 0; for (let v = Math.max(0, med - 21); v <= Math.min(255, med + 21); v++) pres += hist[v];
+        b.fond = med; b.lisse = nf ? pres / nf : 0;
         b.gris = cs.reduce((t, q) => t + q.g, 0) / cs.length;
         b.uni = b.lisse > 0.8;
         const grandes = cs.filter(q => q.h > b.hl * 0.6);
@@ -336,30 +387,12 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
 
   // Traits fins (lettres et leur contour) : plus sombres ou plus clairs que leur voisinage.
   function traits(lum, w, h, r, sens, seuil = 34) {
-    const ferme = oppose(dilater(oppose(dilater(lum, w, h, r)), w, h, r));
-    const ouvre = dilater(oppose(dilater(oppose(lum), w, h, r)), w, h, r);
+    const rien = new Uint8Array(0);
+    const ferme = sens <= 0 ? glisser(glisser(lum, w, h, r, false), w, h, r, true) : rien;
+    const ouvre = sens >= 0 ? glisser(glisser(lum, w, h, r, true), w, h, r, false) : rien;
     const m = new Uint8Array(w * h);
     for (let i = 0; i < m.length; i++) if ((sens <= 0 && ferme[i] - lum[i] > seuil) || (sens >= 0 && lum[i] - ouvre[i] > seuil)) m[i] = 1;
     return m;
-  }
-
-  function morceaux(m, w, h, lum) {
-    const lab = new Int32Array(w * h), out = [], pile = new Int32Array(w * h);
-    for (let s = 0; s < m.length; s++) {
-      if (!m[s] || lab[s]) continue;
-      const c = { id: out.length + 1, n: 0, s: 0, x0: w, y0: h, x1: 0, y1: 0 };
-      let p = 0; pile[p++] = s; lab[s] = c.id;
-      while (p) {
-        const i = pile[--p], x = i % w, y = (i / w) | 0;
-        c.n++; c.s += lum[i]; if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
-        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-          const X = x + dx, Y = y + dy, j = Y * w + X;
-          if (X >= 0 && Y >= 0 && X < w && Y < h && m[j] && !lab[j]) { lab[j] = c.id; pile[p++] = j; }
-        }
-      }
-      out.push(c);
-    }
-    return { lab, out };
   }
 
   // Reconstruit les pixels masqués à partir de ce qui les entoure (du flou vers le net).
@@ -392,17 +425,18 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     fait(rgb, masque.map(v => (v ? 0 : 1)), w, h);
     const trous = [];
     for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) if (masque[y * w + x]) trous.push(y * w + x);
-    for (let t = 0; t < 40; t++) for (const i of trous) for (let k = 0; k < 3; k++) {
+    for (let t = 0; t < 24; t++) for (const i of trous) for (let k = 0; k < 3; k++) {
       const j = i * 3 + k; rgb[j] = (rgb[j - 3] + rgb[j + 3] + rgb[j - w * 3] + rgb[j + w * 3]) / 4;
     }
     // Prolonge les traits du dessin à travers le trou quand les deux bords se ressemblent.
-    const acc = new Float32Array(trous.length * 4), rang = new Map(trous.map((i, n) => [i, n]));
+    const acc = new Float32Array(trous.length * 4), rang = new Int32Array(w * h).fill(-1);
+    trous.forEach((i, n) => { rang[i] = n; });
     const relier = (i0, i1, pas, n) => { // i0 et i1 : pixels sains de part et d'autre
       if (n > 90) return;
       let ecart = 0; for (let k = 0; k < 3; k++) ecart += Math.abs(rgb[i0 * 3 + k] - rgb[i1 * 3 + k]);
       const p = Math.exp(-ecart / 40) * 30 / (n + 5);
       for (let q = 1; q <= n; q++) {
-        const o = rang.get(i0 + q * pas); if (o === undefined) continue;
+        const o = rang[i0 + q * pas]; if (o < 0) continue;
         const f = q / (n + 1); acc[o * 4 + 3] += p;
         for (let k = 0; k < 3; k++) acc[o * 4 + k] += p * (rgb[i0 * 3 + k] * (1 - f) + rgb[i1 * 3 + k] * f);
       }
@@ -427,12 +461,12 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     const bw = b.x1 - b.x0, bh = b.y1 - b.y0;
     const mx = Math.round(Math.max(60, bw * 0.6)), my = Math.round(Math.max(60, bh * 0.8));
     const X0 = Math.max(0, b.x0 - mx), Y0 = Math.max(0, b.y0 - my), X1 = Math.min(L.W, b.x1 + mx), Y1 = Math.min(L.H, b.y1 + my);
-    const w = X1 - X0, h = Y1 - Y0, rgb = new Float32Array(w * h * 3), lum = new Float32Array(w * h);
+    const w = X1 - X0, h = Y1 - Y0, rgb = new Float32Array(w * h * 3), lum = new Uint8Array(w * h);
     const relire = () => {
       for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
         const s = ((y + Y0) * L.W + x + X0) * 4, i = y * w + x;
         rgb[i * 3] = L.d[s]; rgb[i * 3 + 1] = L.d[s + 1]; rgb[i * 3 + 2] = L.d[s + 2];
-        lum[i] = L.d[s] * 0.3 + L.d[s + 1] * 0.59 + L.d[s + 2] * 0.11;
+        lum[i] = (L.d[s] * 77 + L.d[s + 1] * 151 + L.d[s + 2] * 28) >> 8;
       }
     };
     relire();
@@ -461,7 +495,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
       if (pris.reduce((t, c) => t + c.n, 0) > bw * bh * 0.05) break;
     }
 
-    const ids = new Set(pris.map(c => c.id)), m = new Float32Array(w * h);
+    const ids = new Set(pris.map(c => c.id)), m = new Uint8Array(w * h);
     // lettres collées à un trait du dessin : on n'efface que la partie dans le cadre
     const dedans = new Map();
     const mg = sens ? 3 : Math.max(6, Math.min(14, bh * 0.3)); // sur un dessin, marge plus large
@@ -482,7 +516,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     const clair = b.sens > 0;
     if (b.hl) hl = b.hl;
 
-    const masque = Uint8Array.from(dilater(m, w, h, sens ? 4 : 5));
+    const masque = glisser(m, w, h, sens ? 4 : 5, false);
     reconstruire(rgb, masque, w, h);
     for (let i = 0; i < masque.length; i++) if (masque[i]) {
       const s = (((i / w) | 0) + Y0) * L.W * 4 + (i % w + X0) * 4;
@@ -605,6 +639,30 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     GM_setValue('index', idx);
   }
 
+  // Repérage en arrière-plan, pour que la page reste fluide pendant la lecture.
+  let ouvrier = null, ouvrierHS = false, demande = 0;
+  const attentes = new Map();
+  function repererEnFond(L) {
+    const direct = () => reperer(L.d, L.W, L.H);
+    if (!ouvrier && !ouvrierHS) {
+      try {
+        const code = [glisser, morceaux, mediane, reperer].map(String).join('\n') +
+          '\nonmessage=e=>{const{id,d,W,H}=e.data;try{postMessage({id,blocs:reperer(new Uint8ClampedArray(d),W,H)})}catch(x){postMessage({id,erreur:String(x)})}}';
+        ouvrier = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+        const finir = f => { const l = [...attentes.values()]; attentes.clear(); l.forEach(f); };
+        ouvrier.onmessage = e => { const a = attentes.get(e.data.id); attentes.delete(e.data.id); if (a) a(e.data.blocs || null); };
+        ouvrier.onerror = () => { ouvrierHS = true; ouvrier = null; finir(a => a(null)); };
+      } catch (e) { ouvrierHS = true; ouvrier = null; }
+    }
+    if (!ouvrier) return Promise.resolve(direct());
+    return new Promise(ok => {
+      const id = ++demande, copie = L.d.slice().buffer;
+      const garde = setTimeout(() => { if (attentes.delete(id)) ok(direct()); }, 40000);
+      attentes.set(id, b => { clearTimeout(garde); ok(b || direct()); });
+      ouvrier.postMessage({ id, d: copie, W: L.W, H: L.H }, [copie]);
+    });
+  }
+
   // ---------- Planches d'extraits numérotés ----------
   function planches(bande, blocs) {
     const LARG = 1000, HAUT = 1400, out = [];
@@ -649,8 +707,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     const cle = '2:' + lot.map(p => p.url.split('/').pop()).join('|');
     let bulles = memoire()[cle];
     if (!bulles) {
-      await pause(0);
-      const blocs = reperer(L);
+      const blocs = await repererEnFond(L);
       bulles = [];
       if (blocs.length) {
         const rep = await demanderIA(planches(bande, blocs), blocs.length);
@@ -663,7 +720,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
           bulles.push({ n, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: b.lisse, hl: b.hl, texte });
         }
       }
-      memoriser(cle, bulles);
+      if (bulles.length || !blocs.length) memoriser(cle, bulles);
     }
     contexte = contexte.concat(bulles.map(b => b.texte.replace(/\s+/g, ' '))).slice(-15);
 
@@ -781,7 +838,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
   <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 2.0</small></div>`;
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 2.1</small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
