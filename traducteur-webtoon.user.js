@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      3.0.0
+// @version      3.1.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -27,16 +27,16 @@
   // Essayés dans l'ordre : si un modèle est épuisé ou retiré, on passe au suivant.
   // Niveau de réflexion le plus bas accepté par chaque modèle.
   const REFLEXION = { 'gemini-3.6-flash': 'minimal', 'gemini-3.5-flash-lite': 'minimal', 'gemini-3.1-flash-lite': 'minimal', 'gemini-3.8-flash': 'low' };
-  // Lire les bulles : le plus rapide d'abord. Traduire : le meilleur d'abord.
+  // Lire les bulles : le plus rapide d'abord. Traduire : le meilleur compromis d'abord.
   const MODELES = {
     lire: ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'],
-    traduire: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+    traduire: ['gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
   };
   const DELAI = { lire: 30000, traduire: 60000 }, DELAI_IMAGE = 25000;
   const HAUTEUR_LOT = 3500;   // hauteur d'images analysée d'un coup
   const LARGEUR_MAX = 1000;
-  const EN_PARALLELE = 3;     // demandes de lecture en même temps
-  const REPLIQUES_MAX = 150;  // répliques par demande de traduction
+  const EN_PARALLELE = 4;     // demandes à Gemini en même temps
+  const REPLIQUES_LOT = 40;   // répliques par demande de traduction
   const CHAPITRES_EN_MEMOIRE = 60;
 
   const estChapitre = /^\/manga\/[^/]+\/[^/]+/.test(location.pathname) && !/^\/manga\/page\//.test(location.pathname);
@@ -91,34 +91,6 @@
     } finally { imagesEnCours--; const f = fileImages.shift(); if (f) f(); }
   }
 
-  // ---------- Lecture des pixels ----------
-  function lecteur(cv) {
-    const { width: W, height: H } = cv;
-    const img = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H), d = img.data;
-    const px = (x, y) => { const i = (y * W + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
-    const proche = (x, y, c, tol) => {
-      const i = (y * W + x) * 4;
-      return Math.abs(d[i] - c[0]) + Math.abs(d[i + 1] - c[1]) + Math.abs(d[i + 2] - c[2]) <= tol;
-    };
-    // part des pixels d'un segment qui ont la couleur du fond
-    const part = (x0, y0, x1, y1, c, tol) => {
-      let n = 0, bon = 0;
-      if (y0 === y1) for (let x = x0; x <= x1; x += 2) { n++; if (proche(x, y0, c, tol)) bon++; }
-      else for (let y = y0; y <= y1; y += 2) { n++; if (proche(x0, y, c, tol)) bon++; }
-      return n ? bon / n : 0;
-    };
-    return { W, H, d, img, px, proche, part };
-  }
-
-  function basVide(bmp) {
-    const n = Math.min(24, bmp.height), c = document.createElement('canvas');
-    c.width = bmp.width; c.height = n;
-    c.getContext('2d', { willReadFrequently: true }).drawImage(bmp, 0, n - bmp.height);
-    const L = lecteur(c), fond = L.px(L.W >> 1, n - 1);
-    for (let y = 0; y < n; y += 3) if (L.part(0, y, L.W - 1, y, fond, 36) < 0.997) return false;
-    return true;
-  }
-
   // ---------- IA ----------
   const schema = champ => ({
     type: 'array',
@@ -131,18 +103,21 @@ Pour chaque numéro, recopie dans "vo" le texte exact de l'extrait, en entier, d
 Beaucoup d'extraits sont de simples morceaux de dessin : n'invente jamais de texte. Mets "vo": "" s'il n'y a pas de texte lisible.
 Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": ${a}, "vo": "…"}].`;
 
-  const consigneTraduire = (titre, lignes, avant) => `Tu es le traducteur attitré d'un webtoon publié en ${LANGUE}. Série et chapitre : « ${titre} ».
-Voici tout le texte du chapitre, réplique par réplique, dans l'ordre de lecture. Lis d'abord l'ensemble pour comprendre la scène, qui parle à qui et sur quel ton, puis traduis chaque réplique en ${LANGUE} :
+  const consigneTraduire = (titre, script, lignes, deja, avant) => `Tu es le traducteur attitré d'un webtoon publié en ${LANGUE}. Série et chapitre : « ${titre} ».
+Voici le script du chapitre, réplique par réplique, dans l'ordre de lecture. Lis-le en entier pour comprendre la scène, qui parle à qui et sur quel ton :
+${script.map(l => `${l.n}. ${l.vo}`).join('\n')}
+` + (avant.length ? `\nFin du chapitre précédent, déjà traduite :\n${avant.join('\n')}\n` : '') +
+    (deja.length ? `\nRépliques de ce chapitre déjà traduites, à suivre pour les noms, le tutoiement et le ton :\n${deja.map(d => `${d.n}. ${d.fr}`).join('\n')}\n` : '') +
+    `
+Traduis en ${LANGUE} UNIQUEMENT les répliques numéro ${lignes.map(l => l.n).join(', ')} :
 - un vrai dialogue de BD : naturel, vivant, jamais mot à mot, avec les expressions qu'un francophone emploierait ;
 - fidèle au sens, à l'émotion et au niveau de langue, avec les bons accents et la bonne ponctuation ;
 - concis, car le texte doit tenir dans la bulle d'origine ;
-- noms propres, titres et termes récurrents identiques d'un bout à l'autre ; tutoiement ou vouvoiement constant entre deux personnages ; genre des personnages respecté ;
+- noms propres et termes récurrents identiques d'un bout à l'autre ; entre deux personnages, tutoiement par défaut s'ils sont proches ou du même âge, vouvoiement pour un supérieur ou un inconnu, et toujours le même choix ; genre des personnages respecté ;
 - quand une phrase continue sur plusieurs répliques, garde le même découpage ;
 - le texte vient d'une lecture automatique : corrige les fautes de lecture évidentes d'après le contexte.
 Mets "fr": "" pour les crédits, les adresses de sites, les logos et les onomatopées purement décoratives.
-Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1, "fr": "…"}].` +
-    (avant.length ? `\n\nDernières répliques déjà traduites, pour la continuité :\n${avant.join('\n')}` : '') +
-    `\n\nTexte à traduire :\n${lignes.map(l => `${l.n}. ${l.vo}`).join('\n')}`;
+Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : [{"n": ${lignes[0].n}, "fr": "…"}].`;
 
   function lireJSON(t) {
     const a = t.indexOf('['), b = t.lastIndexOf(']');
@@ -150,11 +125,19 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     return JSON.parse(t.slice(a, b + 1));
   }
 
-  async function demanderIA(usage, parts, champ) {
+  // Si un modèle traîne, on lance la même demande sur un autre et on garde la première réponse.
+  async function demanderVite(usage, parts, champ) {
+    const a = demanderIA(usage, parts, champ), premier = MODELES[usage].find(m => !modelesMorts.has(m));
+    const r = await Promise.race([a.then(v => ({ v })), pause(usage === 'lire' ? 9000 : 13000)]);
+    if (r) return r.v;
+    try { return await Promise.any([a, demanderIA(usage, parts, champ, premier)]); } catch (e) { throw (e.errors || [e])[0]; }
+  }
+
+  async function demanderIA(usage, parts, champ, sauf) {
     const cle = GM_getValue('cle', '');
     let derniere = 'Aucun modèle disponible', minute = false;
     for (const modele of [...MODELES[usage]]) {
-      if (modelesMorts.has(modele)) continue;
+      if (modelesMorts.has(modele) || modele === sauf) continue;
       if ((repos.get(modele) || 0) > Date.now()) { minute = true; derniere = 'Limite Gemini par minute atteinte'; continue; }
       const nom = modele.replace('gemini-', '');
       const reflexion = { thinkingConfig: { thinkingLevel: REFLEXION[modele] } };
@@ -208,51 +191,92 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     const e = new Error(derniere); e.attendre = minute; throw e;
   }
 
-  // ---------- Outils de calcul (utilisés aussi en arrière-plan) ----------
-  // Maximum (ou minimum) glissant de rayon r, en temps constant par pixel (van Herk).
-  function glisser(src, w, h, r, mini) {
-    const T = src.constructor, k = 2 * r + 1, tmp = new T(w * h), out = new T(w * h);
-    const vide = mini ? 255 : 0, L = w + 2 * r, a = new T(L).fill(vide), g = new T(L), d = new T(L);
+  // Comic Neue Bold, © The Comic Neue Project Authors, licence SIL Open Font 1.1
+  const URL_POLICE = 'https://cdn.jsdelivr.net/npm/@fontsource/comic-neue@6.0.0/files/comic-neue-latin-700-normal.woff2';
+  // ---------- Atelier : tous les calculs sur les images ----------
+  // Fonction autonome : elle tourne dans plusieurs « ouvriers » en parallèle, ou à défaut dans la page.
+  function creerAtelier(LARGEUR_MAX) {
+  const toile = (w, h) => {
+    if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+    const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+  };
+  const enJpeg = (c, q) => (c.convertToBlob ? c.convertToBlob({ type: 'image/jpeg', quality: q }) : new Promise((ok, ko) => c.toBlob(b => (b ? ok(b) : ko(new Error('Image trop grande'))), 'image/jpeg', q)));
+  const POLICE = t => `700 ${t}px "Traducteur Comic", "Comic Neue", "Comic Sans MS", sans-serif`;
+
+  function lecteur(cv) {
+    const { width: W, height: H } = cv;
+    const img = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H), d = img.data;
+    const px = (x, y) => { const i = (y * W + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
+    const proche = (x, y, c, tol) => {
+      const i = (y * W + x) * 4;
+      return Math.abs(d[i] - c[0]) + Math.abs(d[i + 1] - c[1]) + Math.abs(d[i + 2] - c[2]) <= tol;
+    };
+    // part des pixels d'un segment qui ont la couleur du fond
+    const part = (x0, y0, x1, y1, c, tol) => {
+      let n = 0, bon = 0;
+      if (y0 === y1) for (let x = x0; x <= x1; x += 2) { n++; if (proche(x, y0, c, tol)) bon++; }
+      else for (let y = y0; y <= y1; y += 2) { n++; if (proche(x0, y, c, tol)) bon++; }
+      return n ? bon / n : 0;
+    };
+    return { W, H, d, img, px, proche, part };
+  }
+
+  function basVide(bmp) {
+    const n = Math.min(24, bmp.height), c = toile(bmp.width, n);
+    c.getContext('2d', { willReadFrequently: true }).drawImage(bmp, 0, n - bmp.height);
+    const L = lecteur(c), fond = L.px(L.W >> 1, n - 1);
+    for (let y = 0; y < n; y += 3) if (L.part(0, y, L.W - 1, y, fond, 36) < 0.997) return false;
+    return true;
+  }
+
+  // Maximum glissant de rayon r, en temps constant par pixel (van Herk), pixels 0-255.
+  function dilater(src, w, h, r) {
+    const k = 2 * r + 1, tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+    const L = w + 2 * r, a = new Uint8Array(L), g = new Uint8Array(L), d = new Uint8Array(L);
     for (let y = 0, o = 0; y < h; y++, o += w) {
       for (let x = 0; x < w; x++) a[x + r] = src[o + x];
-      if (mini) {
-        for (let i = 0, c = 0; i < L; i++) { const v = a[i]; if (c === 0) g[i] = v; else { const p = g[i - 1]; g[i] = p < v ? p : v; } if (++c === k) c = 0; }
-        for (let i = L - 1; i >= 0; i--) { const v = a[i]; if (i === L - 1 || (i + 1) % k === 0) d[i] = v; else { const p = d[i + 1]; d[i] = p < v ? p : v; } }
-        for (let x = 0; x < w; x++) { const p = d[x], q = g[x + 2 * r]; tmp[o + x] = p < q ? p : q; }
-      } else {
-        for (let i = 0, c = 0; i < L; i++) { const v = a[i]; if (c === 0) g[i] = v; else { const p = g[i - 1]; g[i] = p > v ? p : v; } if (++c === k) c = 0; }
-        for (let i = L - 1; i >= 0; i--) { const v = a[i]; if (i === L - 1 || (i + 1) % k === 0) d[i] = v; else { const p = d[i + 1]; d[i] = p > v ? p : v; } }
-        for (let x = 0; x < w; x++) { const p = d[x], q = g[x + 2 * r]; tmp[o + x] = p > q ? p : q; }
+      for (let deb = 0; deb < L; deb += k) {
+        const fin = Math.min(L, deb + k);
+        let m = 0; for (let i = deb; i < fin; i++) { const v = a[i]; if (v > m) m = v; g[i] = m; }
+        m = 0; for (let i = fin - 1; i >= deb; i--) { const v = a[i]; if (v > m) m = v; d[i] = m; }
       }
+      for (let x = 0; x < w; x++) { const p = d[x], q = g[x + 2 * r]; tmp[o + x] = p > q ? p : q; }
     }
-    // vertical, ligne par ligne : G = cumul depuis le haut du bloc, D = cumul depuis le bas
-    const M = h + 2 * r, G = new T(w * k), D = new T(w * (k + 1)), H2 = Math.ceil(M / k);
-    const lig = i => (i < r || i >= h + r ? -1 : (i - r) * w);
-    for (let b = 0; b < H2; b++) {
-      const deb = b * k, fin = Math.min(M, deb + k);
-      // D du bloc courant
+    // vertical, ligne par ligne pour rester rapide en mémoire
+    const M = h + 2 * r, G = new Uint8Array(w * k), D = new Uint8Array(w * k);
+    for (let deb = 0; deb < M && deb < h; deb += k) {
+      const fin = Math.min(M, deb + k), d2 = deb + k, f2 = Math.min(M, d2 + k);
       for (let i = fin - 1; i >= deb; i--) {
-        const o = lig(i), q = (i - deb) * w, p = q + w, bas = i === fin - 1;
-        for (let x = 0; x < w; x++) { const v = o < 0 ? vide : tmp[o + x]; if (bas) D[q + x] = v; else { const z = D[p + x]; D[q + x] = mini ? (z < v ? z : v) : (z > v ? z : v); } }
+        const q = (i - deb) * w, p = q + w, o = (i - r) * w, reel = i >= r && i < h + r, bas = i === fin - 1;
+        if (reel) { if (bas) for (let x = 0; x < w; x++) D[q + x] = tmp[o + x]; else for (let x = 0; x < w; x++) { const v = tmp[o + x], z = D[p + x]; D[q + x] = z > v ? z : v; } }
+        else if (bas) D.fill(0, q, q + w); else D.copyWithin(q, p, p + w);
       }
-      // G du bloc suivant
-      const d2 = deb + k, f2 = Math.min(M, d2 + k);
       for (let i = d2; i < f2; i++) {
-        const o = lig(i), q = (i - d2) * w, p = q - w, haut = i === d2;
-        for (let x = 0; x < w; x++) { const v = o < 0 ? vide : tmp[o + x]; if (haut) G[q + x] = v; else { const z = G[p + x]; G[q + x] = mini ? (z < v ? z : v) : (z > v ? z : v); } }
+        const q = (i - d2) * w, p = q - w, o = (i - r) * w, reel = i >= r && i < h + r, haut = i === d2;
+        if (reel) { if (haut) for (let x = 0; x < w; x++) G[q + x] = tmp[o + x]; else for (let x = 0; x < w; x++) { const v = tmp[o + x], z = G[p + x]; G[q + x] = z > v ? z : v; } }
+        else if (haut) G.fill(0, q, q + w); else G.copyWithin(q, p, p + w);
       }
-      for (let i = deb; i < fin && i < h; i++) { // fenêtre [i, i + 2r]
-        const qd = (i - deb) * w, qg = (i + 2 * r - d2) * w, o = i * w, seul = i === deb;
-        if (seul) for (let x = 0; x < w; x++) out[o + x] = D[qd + x];
-        else for (let x = 0; x < w; x++) { const p = D[qd + x], q = G[qg + x]; out[o + x] = mini ? (p < q ? p : q) : (p > q ? p : q); }
+      for (let i = deb; i < fin && i < h; i++) {
+        const qd = (i - deb) * w, qg = (i + 2 * r - d2) * w, o = i * w;
+        if (i === deb) for (let x = 0; x < w; x++) out[o + x] = D[qd + x];
+        else for (let x = 0; x < w; x++) { const p = D[qd + x], q = G[qg + x]; out[o + x] = p > q ? p : q; }
       }
     }
     return out;
   }
+  const inverser = a => { const o = new Uint8Array(a.length); for (let i = 0; i < a.length; i++) o[i] = 255 - a[i]; return o; };
+  // Relief des traits fins : écart entre chaque pixel et son voisinage, foncés (-1) ou clairs (1).
+  function saillie(lum, w, h, r, sens) {
+    const a = sens < 0 ? lum : inverser(lum), f = dilater(inverser(dilater(a, w, h, r)), w, h, r);
+    for (let i = 0; i < f.length; i++) f[i] = 255 - f[i] - a[i];
+    return f;
+  }
 
   // Groupes de pixels qui se touchent.
-  function morceaux(m, w, h, lum, sansLab) {
-    const lab = new Int32Array(w * h), out = [], pile = new Int32Array(w * h);
+  let tLab = new Int32Array(0), tPile = new Int32Array(0);
+  function morceaux(m, w, h, lum) {
+    if (tLab.length < w * h) { tLab = new Int32Array(w * h); tPile = new Int32Array(w * h); } else tLab.fill(0, 0, w * h);
+    const lab = tLab, out = [], pile = tPile;
     for (let s = 0, S = w * h; s < S; s++) {
       if (m[s] === 0 || lab[s] !== 0) continue;
       const id = out.length + 1;
@@ -270,7 +294,6 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     return { lab, out };
   }
 
-  // ---------- Repérage local du texte ----------
   function mediane(t) { if (!t.length) return 0; const s = [...t].sort((a, b) => a - b); return s[s.length >> 1]; }
 
   // Renvoie les blocs de texte de la bande : { x0, y0, x1, y1, sens (-1 foncé, 1 clair), uni, hl }
@@ -280,9 +303,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     const r = Math.round(9 * ech), blocs = [];
     for (const sens of [-1, 1]) {
       // relief = écart entre un pixel et son voisinage lissé : fort sur les traits fins
-      const lisse = sens < 0 ? glisser(glisser(lum, W, H, r, false), W, H, r, true) : glisser(glisser(lum, W, H, r, true), W, H, r, false);
-      const relief = lisse;
-      for (let i = 0; i < relief.length; i++) relief[i] = sens < 0 ? relief[i] - lum[i] : lum[i] - relief[i];
+      const relief = saillie(lum, W, H, r, sens);
       // seuil bas pour les textes fins, seuil haut pour détacher les lettres d'un décor chargé
       for (const seuil of [45, 95]) {
       const m = new Uint8Array(W * H);
@@ -370,29 +391,10 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     return garde.sort((p, q) => p.y0 - q.y0);
   }
 
-  // ---------- Effacement et réécriture ----------
-  // Comic Neue Bold, © The Comic Neue Project Authors, licence SIL Open Font 1.1
-  const URL_POLICE = 'https://cdn.jsdelivr.net/npm/@fontsource/comic-neue@6.0.0/files/comic-neue-latin-700-normal.woff2';
-  const POLICE = t => `700 ${t}px "Traducteur Comic", "Comic Neue", "Comic Sans MS", sans-serif`;
-  let policePrete = null;
-  function chargerPolice() {
-    policePrete = policePrete || (async () => {
-      try {
-        const r = await requete({ method: 'GET', url: URL_POLICE, responseType: 'arraybuffer', timeout: 8000 });
-        if (r.status !== 200) throw new Error('police ' + r.status);
-        document.fonts.add(await new FontFace('Traducteur Comic', r.response, { weight: '700' }).load());
-      } catch (e) { console.warn('[Traducteur FR] police', e); }
-    })();
-    return policePrete;
-  }
-
   // Traits fins (lettres et leur contour) : plus sombres ou plus clairs que leur voisinage.
   function traits(lum, w, h, r, sens, seuil = 34) {
-    const rien = new Uint8Array(0);
-    const ferme = sens <= 0 ? glisser(glisser(lum, w, h, r, false), w, h, r, true) : rien;
-    const ouvre = sens >= 0 ? glisser(glisser(lum, w, h, r, true), w, h, r, false) : rien;
     const m = new Uint8Array(w * h);
-    for (let i = 0; i < m.length; i++) if ((sens <= 0 && ferme[i] - lum[i] > seuil) || (sens >= 0 && lum[i] - ouvre[i] > seuil)) m[i] = 1;
+    for (const s of sens ? [sens] : [-1, 1]) { const f = saillie(lum, w, h, r, s); for (let i = 0; i < m.length; i++) if (f[i] > seuil) m[i] = 1; }
     return m;
   }
 
@@ -517,8 +519,19 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     const clair = b.sens > 0;
     if (b.hl) hl = b.hl;
 
-    const masque = glisser(m, w, h, sens ? 4 : 5, false);
-    reconstruire(rgb, masque, w, h);
+    const masque = dilater(m, w, h, sens ? 4 : 5);
+    { // on ne reconstruit que le rectangle utile
+      let ax = w, ay = h, bx = 0, by = 0;
+      for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) if (masque[i]) { if (x < ax) ax = x; if (x > bx) bx = x; if (y < ay) ay = y; if (y > by) by = y; }
+      ax = Math.max(0, ax - 12); ay = Math.max(0, ay - 12); bx = Math.min(w - 1, bx + 12); by = Math.min(h - 1, by + 12);
+      const w2 = bx - ax + 1, h2 = by - ay + 1;
+      if (w2 > 2 && h2 > 2) {
+        const c2 = new Float32Array(w2 * h2 * 3), m2 = new Uint8Array(w2 * h2);
+        for (let y = 0; y < h2; y++) { const o = (y + ay) * w + ax; c2.set(rgb.subarray(o * 3, (o + w2) * 3), y * w2 * 3); m2.set(masque.subarray(o, o + w2), y * w2); }
+        reconstruire(c2, m2, w2, h2);
+        for (let y = 0; y < h2; y++) rgb.set(c2.subarray(y * w2 * 3, (y + 1) * w2 * 3), ((y + ay) * w + ax) * 3);
+      }
+    }
     for (let i = 0; i < masque.length; i++) if (masque[i]) {
       const s = (((i / w) | 0) + Y0) * L.W * 4 + (i % w + X0) * 4;
       L.d[s] = rgb[i * 3]; L.d[s + 1] = rgb[i * 3 + 1]; L.d[s + 2] = rgb[i * 3 + 2];
@@ -629,6 +642,106 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     }
   }
 
+  // Recolle des images consécutives : une bulle à cheval sur deux images redevient entière.
+  async function recoller(blobs) {
+    const bmps = await Promise.all(blobs.map(b => createImageBitmap(b)));
+    const W = Math.min(LARGEUR_MAX, Math.max(...bmps.map(b => b.width))), zones = [];
+    let y = 0;
+    for (const b of bmps) { const h = Math.round(b.height * W / b.width); zones.push({ y, h }); y += h; }
+    const bande = toile(W, y), ctx = bande.getContext('2d', { willReadFrequently: true });
+    bmps.forEach((b, i) => { ctx.drawImage(b, 0, zones[i].y, W, zones[i].h); b.close(); });
+    return { bande, zones, W };
+  }
+
+  return {
+    async police(tampon) {
+      const f = typeof document === 'undefined' ? self.fonts : document.fonts;
+      f.add(await new FontFace('Traducteur Comic', tampon, { weight: '700' }).load());
+    },
+    async mesurer(blob) {
+      const b = await createImageBitmap(blob), r = { h: b.height * Math.min(LARGEUR_MAX, b.width) / b.width, vide: basVide(b) };
+      b.close(); return r;
+    },
+    // trouve les textes et découpe un extrait de chacun
+    async analyser(blobs) {
+      const { bande } = await recoller(blobs), L = lecteur(bande), blocs = reperer(L.d, L.W, L.H), out = [];
+      for (const b of blocs) {
+        const m = Math.round(b.hl * 0.9 + 4), x0 = Math.max(0, b.x0 - m), y0 = Math.max(0, b.y0 - m);
+        const w = Math.min(L.W, b.x1 + m) - x0, h = Math.min(L.H, b.y1 + m) - y0;
+        out.push({ bulle: { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: +b.lisse.toFixed(3), hl: b.hl, lettres: b.n }, extrait: await createImageBitmap(bande, x0, y0, w, h) });
+      }
+      return out;
+    },
+    // efface, réécrit et rend une image finie par page (null si rien n'a changé)
+    async rendre(blobs, bulles) {
+      const { bande, zones, W } = await recoller(blobs), out = [];
+      ecrire(bande, lecteur(bande), bulles);
+      for (const z of zones) {
+        if (!bulles.some(b => b.y1 + 60 > z.y && b.y0 - 60 < z.y + z.h)) { out.push(null); continue; }
+        const c = toile(W, z.h); c.getContext('2d').drawImage(bande, 0, z.y, W, z.h, 0, 0, W, z.h);
+        out.push(await enJpeg(c, 0.9));
+      }
+      return out;
+    },
+  };
+  }
+
+  // Répartit le travail entre les ouvriers ; les tâches urgentes passent devant.
+  const equipe = (() => {
+    const nb = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1)), file = [], libres = [];
+    let local = null, demarre = null, tampon = null;
+    const chezMoi = () => (local = local || creerAtelier(LARGEUR_MAX));
+    const finir = (o, e) => {
+      const t = o.tache; o.tache = null; clearTimeout(o.garde);
+      if (t) e.data.erreur ? t.ko(new Error(e.data.erreur)) : t.ok(e.data.r);
+      libres.push(o); servir();
+    };
+    const recruter = () => {
+      const code = `const A=(${creerAtelier})(${LARGEUR_MAX});onmessage=async e=>{const{f,a}=e.data;try{const r=await A[f](...a);postMessage({r},f==='analyser'?r.map(x=>x.extrait):[])}catch(x){postMessage({erreur:String(x&&x.message||x)})}}`;
+      try {
+        if (typeof OffscreenCanvas === 'undefined') throw new Error('OffscreenCanvas absent');
+        const u = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+        for (let i = 0; i < nb; i++) {
+          const o = { w: new Worker(u), tache: null };
+          o.w.onmessage = e => finir(o, e);
+          o.w.onerror = () => { const t = o.tache; o.tache = null; o.mort = true; if (t) { t.secours = true; file.unshift(t); } servir(); };
+          if (tampon) o.w.postMessage({ f: 'police', a: [tampon] }), o.tache = { ok() {}, ko() {} }; else libres.push(o);
+          equipiers.push(o);
+        }
+      } catch (e) { console.warn('[Traducteur FR] calcul dans la page', e); }
+    };
+    const equipiers = [];
+    const servir = () => {
+      while (file.length) {
+        const vivants = equipiers.some(o => !o.mort);
+        if (!vivants || file[0].secours) {
+          const t = file.shift();
+          (async () => { await pause(0); return chezMoi()[t.f](...t.a); })().then(t.ok, t.ko);
+          continue;
+        }
+        while (libres.length && libres[0].mort) libres.shift();
+        if (!libres.length) return;
+        const o = libres.shift(), t = file.shift();
+        o.tache = t;
+        // un ouvrier bloqué est remplacé par un calcul dans la page
+        o.garde = setTimeout(() => { if (o.tache !== t) return; o.mort = true; o.tache = null; o.w.terminate(); t.secours = true; file.unshift(t); servir(); }, 60000);
+        o.w.postMessage({ f: t.f, a: t.a });
+      }
+    };
+    return {
+      nb,
+      preparer: () => (demarre = demarre || (async () => {
+        try {
+          const r = await requete({ method: 'GET', url: URL_POLICE, responseType: 'arraybuffer', timeout: 8000 });
+          if (r.status === 200) tampon = r.response;
+        } catch (e) { console.warn('[Traducteur FR] police', e); }
+        recruter();
+        if (tampon) chezMoi().police(tampon.slice(0)).catch(() => {});
+      })()),
+      faire: (f, a, urgent) => new Promise((ok, ko) => { const t = { f, a, ok, ko }; urgent ? file.unshift(t) : file.push(t); servir(); }),
+    };
+  })();
+
   // ---------- Mémoire (évite de repayer un chapitre déjà lu) ----------
   const cheminDe = u => new URL(u, location.href).pathname;
   const memoire = chemin => { const m = GM_getValue('m:' + chemin, null); return m && m.v === 3 ? m : null; };
@@ -640,191 +753,194 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     GM_setValue('index', idx);
   }
 
-  // Repérage en arrière-plan, pour que la page reste fluide pendant la lecture.
-  let ouvrier = null, ouvrierHS = false, demande = 0;
-  const attentes = new Map();
-  function repererEnFond(L) {
-    const direct = () => reperer(L.d, L.W, L.H);
-    if (!ouvrier && !ouvrierHS) {
-      try {
-        const code = [glisser, morceaux, mediane, reperer].map(String).join('\n') +
-          '\nonmessage=e=>{const{id,d,W,H}=e.data;try{postMessage({id,blocs:reperer(new Uint8ClampedArray(d),W,H)})}catch(x){postMessage({id,erreur:String(x)})}}';
-        ouvrier = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
-        const finir = f => { const l = [...attentes.values()]; attentes.clear(); l.forEach(f); };
-        ouvrier.onmessage = e => { const a = attentes.get(e.data.id); attentes.delete(e.data.id); if (a) a(e.data.blocs || null); };
-        ouvrier.onerror = () => { ouvrierHS = true; ouvrier = null; finir(a => a(null)); };
-      } catch (e) { ouvrierHS = true; ouvrier = null; }
-    }
-    if (!ouvrier) return Promise.resolve(direct());
-    return new Promise(ok => {
-      const id = ++demande, copie = L.d.slice().buffer;
-      const garde = setTimeout(() => { if (attentes.delete(id)) ok(direct()); }, 40000);
-      attentes.set(id, b => { clearTimeout(garde); ok(b || direct()); });
-      ouvrier.postMessage({ id, d: copie, W: L.W, H: L.H }, [copie]);
-    });
-  }
-
-  const versBlob = cv => new Promise((ok, ko) => cv.toBlob(b => (b ? ok(b) : ko(new Error('Image trop grande'))), 'image/jpeg', 0.92));
-  const versB64 = cv => cv.toDataURL('image/jpeg', 0.75).split(',')[1];
   const toile = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 
   // ---------- Planches d'extraits numérotés ----------
-  // On y colle les textes découpés de tout le chapitre ; chaque planche pleine part aussitôt en lecture.
+  // On y colle les textes découpés du chapitre ; chaque planche pleine part aussitôt en lecture.
   function classeur(surPlanche) {
-    const LARG = 1000, HAUT = 1400, MAX = 32;
-    let c = null, ctx, x = 0, y = 0, rang = 0, premier = 0, dernier = 0;
+    const LARG = 1000, HAUT = 1400;
+    let c = null, ctx, x = 0, y = 0, rang = 0, premier = 0, dernier = 0, nb = 0;
     const fermer = () => {
       if (!c) return;
       const f = toile(LARG, Math.max(64, Math.min(HAUT, y + rang + 8)));
-      f.getContext('2d').drawImage(c, 0, 0); c.width = 0; c = null;
-      surPlanche(versB64(f), premier, dernier);
+      f.getContext('2d').drawImage(c, 0, 0); c.width = 0; c = null; nb++;
+      surPlanche(f.toDataURL('image/jpeg', 0.75).split(',')[1], premier, dernier);
     };
     const ouvrir = n => { c = toile(LARG, HAUT); ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, LARG, HAUT); x = 8; y = 8; rang = 0; premier = n; };
-    const ajouter = (bande, b, n) => {
-      const m = Math.round(b.hl * 0.9 + 4);
-      const x0 = Math.max(0, b.x0 - m), y0 = Math.max(0, b.y0 - m), w = Math.min(bande.width, b.x1 + m) - x0, h = Math.min(bande.height, b.y1 + m) - y0;
-      const e = Math.min(Math.max(0.6, Math.min(1.7, 24 / b.hl)), (LARG - 16) / w, (HAUT - 60) / h), W = Math.round(w * e), H = Math.round(h * e);
-      if (c && dernier - premier + 1 >= MAX) fermer();
+    const ajouter = (img, hl, n) => {
+      const w = img.width, h = img.height;
+      const e = Math.min(Math.max(0.6, Math.min(1.7, 24 / hl)), (LARG - 16) / w, (HAUT - 60) / h), W = Math.round(w * e), H = Math.round(h * e);
+      if (c && dernier - premier + 1 >= 30) fermer();
       if (!c) ouvrir(n);
       if (x + W > LARG - 8) { x = 8; y += rang + 10; rang = 0; }
       if (y + H + 34 > HAUT) { fermer(); ouvrir(n); }
       ctx.fillStyle = '#d00'; ctx.font = '700 24px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
       ctx.fillText(String(n), x, y);
-      ctx.drawImage(bande, x0, y0, w, h, x, y + 28, W, H);
+      ctx.drawImage(img, x, y + 28, W, H); img.close();
       ctx.strokeStyle = '#d00'; ctx.lineWidth = 2; ctx.strokeRect(x, y + 28, W, H);
       x += Math.max(W, 56) + 14; rang = Math.max(rang, H + 28); dernier = n;
     };
-    return { ajouter, fermer };
+    return { ajouter, fermer, debut: () => { if (!nb) fermer(); } };
   }
 
   // ---------- Images du chapitre ----------
-  // Garde les fichiers (légers) et ne décode que ce qui sert, pour ménager la mémoire du téléphone.
   function reserve(urls) {
     const blobs = new Map();
     const blob = i => {
       if (!blobs.has(i)) { const p = chargerBlob(urls[i]); p.catch(() => {}); blobs.set(i, p); }
       return blobs.get(i);
     };
-    return {
-      n: urls.length,
-      avancer: (i, k = 4) => { for (let j = i; j < Math.min(urls.length, i + k); j++) blob(j); },
-      image: async i => createImageBitmap(await blob(i)),
-      oublier: i => blobs.delete(i),
+    return { n: urls.length, blob, oublier: i => blobs.delete(i) };
+  }
+
+  // Limite le nombre de travaux simultanés.
+  function guichet(max) {
+    let n = 0; const file = [];
+    return async f => {
+      if (n >= max) await new Promise(ok => file.push(ok)); else n++;
+      try { return await f(); } finally { const s = file.shift(); if (s) s(); else n--; }
     };
   }
-
-  // Recolle des images consécutives : une bulle à cheval sur deux images redevient entière.
-  function recoller(bmps) {
-    const W = Math.min(LARGEUR_MAX, Math.max(...bmps.map(b => b.width))), zones = [];
-    let y = 0;
-    for (const b of bmps) { const h = Math.round(b.height * W / b.width); zones.push({ y, h }); y += h; }
-    const bande = toile(W, y), ctx = bande.getContext('2d', { willReadFrequently: true });
-    bmps.forEach((b, i) => { ctx.drawImage(b, 0, zones[i].y, W, zones[i].h); b.close(); });
-    return { bande, zones, W };
-  }
-
-  // Réunit les images à partir de i, en ne s'arrêtant qu'entre deux images au bord vide.
-  async function groupe(res, i) {
-    const bmps = []; let h = 0, k = i;
-    for (; k < res.n; k++) {
-      res.avancer(k);
-      let b;
-      try { b = await res.image(k); } catch (e) { if (!bmps.length) return { bmps, suite: i + 1, erreur: e }; break; }
-      const hp = b.height * Math.min(LARGEUR_MAX, b.width) / b.width;
-      if (bmps.length && h + hp > HAUTEUR_LOT && (h + hp > HAUTEUR_LOT * 2 || basVide(bmps[bmps.length - 1]))) { b.close(); break; }
-      bmps.push(b); h += hp;
-    }
-    return { bmps, suite: k };
-  }
+  const gemini = guichet(EN_PARALLELE);
 
   // ---------- Demandes avec reprise ----------
   class Arret extends Error {}
   async function insister(faire, dire, continuer) {
     for (let essai = 0; ; essai++) {
       if (!continuer()) throw new Arret();
-      try { return await faire(); } catch (e) {
-        if (e.cle || e.fatal || e.passer || /Quota/.test(e.message) || essai >= 4) throw e;
-        dire(e.attendre ? 'Limite Gemini, reprise dans 20 s' : e.message);
-        await pause(e.attendre ? 20000 : 2000 * (essai + 1));
+      try { return await gemini(faire); } catch (e) {
+        if (e.cle || e.fatal || e.passer || /Quota/.test(e.message) || essai >= 5) throw e;
+        if (e.attendre) dire('Limite Gemini, reprise dans 15 s');
+        await pause(e.attendre ? 15000 : 1500 * (essai + 1));
       }
     }
   }
 
-  // Une seule scène refusée ne doit pas bloquer le chapitre : on coupe en deux jusqu'à l'isoler.
-  async function traduireLignes(titre, lignes, avant, dire, continuer) {
+  // Une seule scène refusée ne doit pas bloquer le reste : on coupe en deux jusqu'à l'isoler.
+  async function traduireLignes(ctx, lignes, tour = 0) {
     if (!lignes.length) return [];
+    const { titre, script, deja, avant, dire, continuer } = ctx;
     try {
-      const rep = await insister(() => demanderIA('traduire', [{ text: consigneTraduire(titre, lignes, avant) }], 'fr'), dire, continuer);
-      const ok = rep.filter(r => lignes.some(l => l.n === r.n));
-      const vus = new Set(ok.map(r => r.n)), oublies = lignes.filter(l => !vus.has(l.n));
-      if (oublies.length && ok.length) return ok.concat(await traduireLignes(titre, oublies, ok.slice(-12).map(r => r.fr).filter(Boolean), dire, continuer));
-      return ok;
+      const rep = await insister(() => demanderVite('traduire', [{ text: consigneTraduire(titre, script, lignes, deja(), avant) }], 'fr'), dire, continuer);
+      const ok = rep.filter(r => lignes.some(l => l.n === r.n)), vus = new Set(ok.map(r => r.n)), oublies = lignes.filter(l => !vus.has(l.n));
+      return oublies.length && tour < 2 ? ok.concat(await traduireLignes(ctx, oublies, tour + 1)) : ok;
     } catch (e) {
       if (!e.passer) throw e;
-      if (lignes.length <= 6) return []; // passage refusé : il reste en version originale
-      const m = lignes.length >> 1, un = await traduireLignes(titre, lignes.slice(0, m), avant, dire, continuer);
-      return un.concat(await traduireLignes(titre, lignes.slice(m), un.slice(-12).map(r => r.fr).filter(Boolean), dire, continuer));
+      // le script entier peut suffire à faire refuser : on ne garde que le voisinage
+      if (lignes.length <= 5) return []; // passage refusé : il reste en version originale
+      const m = lignes.length >> 1, moities = [lignes.slice(0, m), lignes.slice(m)];
+      return (await Promise.all(moities.map(l => traduireLignes({ ...ctx, script: l }, l, tour)))).flat();
     }
   }
 
-  // ---------- Préparation d'un chapitre complet ----------
-  async function preparerChapitre({ chemin, titre, res, dire, continuer, garder }) {
-    const lots = [], vo = new Map(), lectures = [], serie = chemin.split('/')[2];
-    let n = 0, enVol = 0, panne = null, file = [];
-    const lecture = async (b64, a, b) => {
-      if (enVol >= EN_PARALLELE) await new Promise(ok => file.push(ok));
-      enVol++;
-      try {
-        if (panne) return;
-        const rep = await insister(() => demanderIA('lire', [{ text: consigneLire(a, b) }, { inlineData: { mimeType: 'image/jpeg', data: b64 } }], 'vo'), dire, continuer);
-        for (const r of rep) if (r.n >= a && r.n <= b) vo.set(r.n, String(r.vo || '').replace(/\s+/g, ' ').trim());
-      } catch (e) { if (!e.passer) panne = panne || e; } finally { enVol--; const f = file.shift(); if (f) f(); }
-    };
-    const planche = classeur((b64, a, b) => lectures.push(lecture(b64, a, b)));
+  // ---------- Préparation d'un chapitre ----------
+  // surLot(lot) est appelé dès que toutes les bulles d'un groupe d'images sont traduites.
+  async function preparerChapitre({ chemin, titre, res, dire, continuer, garder, surLot = () => {}, temps = {} }) {
+    await equipe.preparer();
+    const debut = performance.now(), marque = k => { temps[k] = Math.round((performance.now() - debut) / 100) / 10; };
+    const serie = chemin.split('/')[2], avant = GM_getValue('s:' + serie, []);
+    const lots = [], bulles = new Map(), vo = new Map(), fr = new Map(), lectures = [], traductions = [];
+    let n = 0, panne = null, toutLu = false, lancees = 0, vues = 0;
+    const echouer = e => { if (!panne) panne = e; };
+    const verifier = () => { if (!continuer()) throw new Arret(); if (panne) throw panne; };
 
-    for (let i = 0; i < res.n;) {
-      if (!continuer()) throw new Arret();
-      if (panne) throw panne;
-      dire(`Lecture du chapitre ${i}/${res.n}`);
-      const { bmps, suite } = await groupe(res, i);
-      if (bmps.length) {
-        const nb = bmps.length, { bande } = recoller(bmps), blocs = await repererEnFond(lecteur(bande));
-        const bulles = blocs.map(b => ({ n: ++n, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: +b.lisse.toFixed(3), hl: b.hl, lettres: b.n }));
-        bulles.forEach(b => planche.ajouter(bande, b, b.n));
-        lots.push({ de: i, nb, bulles });
-        bande.width = 0;
+    // un groupe est prêt quand chacune de ses bulles est traduite ou écartée
+    const livrer = () => {
+      for (const l of lots) {
+        if (l.livre || !l.complet || !l.bulles.every(b => fr.has(b.n))) continue;
+        l.livre = true;
+        surLot({ de: l.de, nb: l.nb, bulles: finales(l) });
       }
-      if (!garder) for (let k = i; k < suite; k++) res.oublier(k);
-      i = suite;
-      await pause(0);
+    };
+    const finales = l => l.bulles.map(b => ({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: b.lisse, hl: b.hl, texte: fr.get(b.n) || '' })).filter(b => /[\p{L}\p{N}!?]/u.test(b.texte));
+
+    const script = () => [...vo.keys()].sort((a, b) => a - b).filter(k => vo.get(k)).map(k => ({ n: k, vo: vo.get(k) }));
+    const traduire = lignes => {
+      const ctx = { titre, script: script(), avant, dire, continuer, deja: () => [...fr].filter(e => e[1]).slice(-25).map(e => ({ n: e[0], fr: e[1] })) };
+      traductions.push(traduireLignes(ctx, lignes).then(rep => {
+        rep.forEach(r => fr.set(r.n, String(r.fr || '').trim()));
+        lignes.forEach(l => { if (!fr.has(l.n)) fr.set(l.n, ''); });
+        livrer();
+      }).catch(echouer));
+    };
+
+    // Dès qu'un passage est lu, il part en traduction avec tout ce qui a déjà été lu comme contexte.
+    const avancerTraduction = () => {
+      let fin = lancees; while (vo.has(fin + 1)) fin++;
+      const pret = script().filter(l => l.n > lancees && l.n <= fin);
+      if (!toutLu && pret.length < (traductions.length ? REPLIQUES_LOT * 0.6 : 5)) return;
+      lancees = fin;
+      const k = Math.ceil(pret.length / REPLIQUES_LOT), t = Math.ceil(pret.length / k);
+      for (let i = 0; i < pret.length; i += t) traduire(pret.slice(i, i + t));
+    };
+
+    const lire = async (b64, a, b) => {
+      try {
+        const rep = await insister(() => demanderVite('lire', [{ text: consigneLire(a, b) }, { inlineData: { mimeType: 'image/jpeg', data: b64 } }], 'vo'), dire, continuer);
+        for (const r of rep) {
+          const z = bulles.get(r.n); if (!z || r.n < a || r.n > b) continue;
+          // le texte lu doit correspondre au nombre de lettres repérées, sinon c'est du dessin
+          const t = String(r.vo || '').replace(/\s+/g, ' ').trim(), lu = (t.match(/[\p{L}\p{N}!?]/gu) || []).length;
+          vo.set(r.n, lu >= 2 && lu >= z.lettres * 0.15 && lu <= z.lettres * 4 + 6 ? t : '');
+        }
+      } catch (e) { if (!e.passer) { echouer(e); return; } }
+      for (let k = a; k <= b; k++) { if (!vo.has(k)) vo.set(k, ''); if (!vo.get(k)) fr.set(k, ''); }
+      livrer(); avancerTraduction();
+    };
+    const planche = classeur((b64, a, b) => lectures.push(lire(b64, a, b)));
+
+    // 1. images : chargées, mesurées et analysées en parallèle, rangées dans l'ordre
+    const mesures = [], mesure = i => (mesures[i] = mesures[i] || res.blob(i).then(b => equipe.faire('mesurer', [b])).catch(() => null));
+    const analyses = guichet(equipe.nb + 1), attente = [];
+    for (let i = 0; i < res.n;) {
+      verifier();
+      for (let k = i; k < Math.min(res.n, i + 8); k++) mesure(k);
+      const lot = []; let h = 0, k = i;
+      for (; k < res.n; k++) {
+        const m = await mesure(k);
+        if (!m) { if (!lot.length) k++; break; } // image cassée : laissée telle quelle
+        if (lot.length && h + m.h > HAUTEUR_LOT && (h + m.h > HAUTEUR_LOT * 2 || lot[lot.length - 1].vide)) break;
+        lot.push(m); h += m.h; if (k + 8 < res.n) mesure(k + 8);
+      }
+      if (lot.length) {
+        const de = i, nb = lot.length;
+        attente.push(analyses(async () => equipe.faire('analyser', [await Promise.all(lot.map((_, j) => res.blob(de + j)))])).then(r => {
+          if (!garder) for (let j = 0; j < nb; j++) res.oublier(de + j);
+          return { de, nb, r };
+        }));
+      }
+      i = k;
+      // range ce qui est prêt, sans bloquer la suite
+      while (attente.length > equipe.nb + 2) await ranger(attente.shift());
     }
+    async function ranger(p) {
+      const { de, nb, r } = await p;
+      verifier();
+      const l = { de, nb, bulles: r.map(x => ({ n: ++n, ...x.bulle })) };
+      l.bulles.forEach((b, j) => { bulles.set(b.n, b); planche.ajouter(r[j].extrait, b.hl, b.n); });
+      l.complet = true; lots.push(l); vues += nb;
+      if (n >= 6) planche.debut(); // le premier écran n'attend pas une planche pleine
+      dire(`Lecture du chapitre ${vues}/${res.n}`);
+      if (!l.bulles.length) livrer();
+    }
+    while (attente.length) await ranger(attente.shift());
     planche.fermer();
-    dire('Lecture des bulles…');
-    await Promise.all(lectures);
-    if (panne) throw panne;
+    marque('reperage');
 
-    // le texte lu doit correspondre au nombre de lettres repérées, sinon c'est du dessin
-    const toutes = lots.flatMap(l => l.bulles), lignes = [];
-    for (const b of toutes) {
-      const t = vo.get(b.n) || '', lu = (t.match(/[\p{L}\p{N}!?]/gu) || []).length;
-      if (lu >= 2 && lu >= b.lettres * 0.15 && lu <= b.lettres * 4 + 6) lignes.push({ n: b.n, vo: t });
-    }
-    if (toutes.length > 5 && !vo.size) throw new Error("Gemini n'a rien pu lire");
+    // 2. lecture puis traduction
+    await Promise.all(lectures); verifier(); marque('lecture');
+    toutLu = true;
+    const total = script().length;
+    dire(`Traduction (${total} répliques)…`);
+    if (n > 5 && !total) throw new Error("Gemini n'a rien pu lire");
+    avancerTraduction();
+    for (let k = 0; k < traductions.length; k++) await traductions[k];
+    verifier(); marque('traduction');
+    if (total > 5 && ![...fr.values()].some(Boolean)) { const e = new Error('Gemini refuse ce chapitre'); e.fatal = true; throw e; }
 
-    const fr = new Map();
-    let avant = GM_getValue('s:' + serie, []);
-    for (let k = 0; k < lignes.length; k += REPLIQUES_MAX) {
-      dire(`Traduction du chapitre (${lignes.length} répliques)…`);
-      const rep = await traduireLignes(titre, lignes.slice(k, k + REPLIQUES_MAX), avant, dire, continuer);
-      rep.forEach(r => fr.set(r.n, String(r.fr || '').trim()));
-      avant = rep.map(r => String(r.fr || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(-15);
-    }
-    if (lignes.length > 5 && !fr.size) { const e = new Error('Gemini refuse ce chapitre'); e.fatal = true; throw e; }
-    if (avant.length) GM_setValue('s:' + serie, avant);
-
-    const donnees = { v: 3, pages: res.n, lots: lots.map(l => ({ de: l.de, nb: l.nb, bulles: l.bulles
-      .map(b => ({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: b.lisse, hl: b.hl, texte: fr.get(b.n) || '' }))
-      .filter(b => /[\p{L}\p{N}!?]/u.test(b.texte)) })) };
+    const fin = [...fr].sort((a, b) => a[0] - b[0]).map(e => e[1]).filter(Boolean).slice(-15);
+    if (fin.length) GM_setValue('s:' + serie, fin);
+    const donnees = { v: 3, pages: res.n, lots: lots.map(l => ({ de: l.de, nb: l.nb, bulles: finales(l) })) };
     memoriser(chemin, donnees);
     return donnees;
   }
@@ -840,31 +956,28 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     p.img.src = src;
   }
 
-  async function mettreEnPage(donnees, res) {
-    await chargerPolice();
-    const reste = donnees.lots.filter(l => l.bulles.length && !pages[l.de].fr), total = reste.length;
-    while (reste.length && actif) {
-      // d'abord ce que tu es en train de regarder, puis la suite
-      const dist = l => { const r = pages[l.de].img.getBoundingClientRect(), f = pages[l.de + l.nb - 1].img.getBoundingClientRect(); return f.bottom < 0 ? 1e6 - f.bottom : Math.max(0, r.top); };
-      reste.sort((a, b) => dist(a) - dist(b));
-      const l = reste.shift();
-      etat(`Mise en page ${total - reste.length}/${total}`);
-      try {
-        const bmps = []; for (let k = 0; k < l.nb; k++) { res.avancer(l.de + k); bmps.push(await res.image(l.de + k)); }
-        const { bande, zones, W } = recoller(bmps);
-        ecrire(bande, lecteur(bande), l.bulles);
-        for (let k = 0; k < l.nb; k++) {
-          const z = zones[k], p = pages[l.de + k];
-          if (l.bulles.some(b => b.y1 + 60 > z.y && b.y0 - 60 < z.y + z.h)) {
-            const c = toile(W, z.h); c.getContext('2d').drawImage(bande, 0, z.y, W, z.h, 0, 0, W, z.h);
-            p.fr = URL.createObjectURL(await versBlob(c)); c.width = 0; afficher(p);
-          }
-          res.oublier(l.de + k);
-        }
-        bande.width = 0;
-      } catch (e) { console.warn('[Traducteur FR] mise en page', e); }
-      await pause(0);
-    }
+  // Met en page les groupes prêts, en commençant par ce que tu es en train de regarder.
+  function metteurEnPage(res) {
+    const reste = []; let vols = 0, faits = 0, total = 0, fini = null, ferme = false;
+    const dist = l => { const r = pages[l.de].img.getBoundingClientRect(), f = pages[l.de + l.nb - 1].img.getBoundingClientRect(); return f.bottom < 0 ? 1e6 - f.bottom : Math.max(0, r.top); };
+    const suite = () => {
+      if (ferme && !vols && (!reste.length || !actif)) { if (fini) fini(); return; }
+      while (reste.length && vols < equipe.nb && actif) {
+        let k = 0, best = Infinity;
+        reste.forEach((l, i) => { const d = dist(l); if (d < best) { best = d; k = i; } });
+        const l = reste.splice(k, 1)[0]; vols++;
+        (async () => {
+          const ids = [...Array(l.nb).keys()].map(j => l.de + j);
+          const images = await equipe.faire('rendre', [await Promise.all(ids.map(res.blob)), l.bulles], true);
+          images.forEach((b, j) => { if (b) { const p = pages[ids[j]]; p.fr = URL.createObjectURL(b); afficher(p); } res.oublier(ids[j]); });
+        })().catch(e => console.warn('[Traducteur FR] mise en page', e)).then(() => { vols--; faits++; suite(); });
+      }
+    };
+    return {
+      ajouter(l) { if (!l.bulles.length || pages[l.de].fr) return; total++; reste.push(l); suite(); },
+      terminer: () => new Promise(ok => { ferme = true; fini = ok; suite(); }),
+      etat: () => `${faits}/${total}`,
+    };
   }
 
   const titreDe = doc => ((doc.querySelector('h1') || {}).textContent || doc.title || '').replace(/\s+/g, ' ').trim();
@@ -872,18 +985,25 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
   async function lancer() {
     if (enCours) return;
     enCours = true;
+    const debut = performance.now(), temps = {};
     try {
       const imgs = [...document.querySelectorAll(SELECTEUR)];
       if (!pages.length) pages = imgs.map(img => ({ img, url: urlImage(img) }));
       if (!pages.length) { etat('Aucune image trouvée sur cette page', 6000); return; }
-      const res = reserve(pages.map(p => p.url));
-      let donnees = memoire(location.pathname);
-      if (!donnees || donnees.pages !== pages.length) {
-        donnees = await preparerChapitre({ chemin: location.pathname, titre: titreDe(document), res, dire: etat, continuer: () => actif, garder: true });
+      const res = reserve(pages.map(p => p.url)), page = metteurEnPage(res);
+      const donnees = memoire(location.pathname);
+      if (donnees && donnees.pages === pages.length) {
+        etat('Mise en page…');
+        await equipe.preparer(); donnees.lots.forEach(page.ajouter);
+      } else {
+        etat('Lecture du chapitre…');
+        await preparerChapitre({ chemin: location.pathname, titre: titreDe(document), res, dire: etat, continuer: () => actif, garder: true, surLot: page.ajouter, temps });
+        etat('Mise en page…');
       }
-      await mettreEnPage(donnees, res);
+      await page.terminer();
       if (!actif) return;
-      etat('Chapitre prêt', 4000);
+      const s = Math.round((performance.now() - debut) / 1000);
+      etat(`Chapitre prêt en ${s} s` + (temps.traduction ? ` (repérage ${Math.round(temps.reperage)}, lecture ${Math.round(temps.lecture)}, traduction ${Math.round(temps.traduction)})` : ''), 12000);
       surveillerSuite();
     } catch (e) {
       if (e instanceof Arret) return;
@@ -936,7 +1056,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
   <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 3.0</small></div>`;
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 3.1</small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
