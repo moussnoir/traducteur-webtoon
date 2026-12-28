@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      1.1.0
+// @version      1.2.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -24,9 +24,12 @@
   const LANGUE = 'français';
   const SELECTEUR = '.read-content img';
   // Essayés dans l'ordre : si un modèle est épuisé ou retiré, on passe au suivant.
-  const MODELES = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
-  const HAUTEUR_PREMIER = 3000; // premier lot plus petit : résultat visible plus vite
-  const HAUTEUR_LOT = 7000;   // hauteur max d'images envoyées par requête
+  // Les plus rapides d'abord ; la valeur est le niveau de réflexion le plus bas accepté.
+  const REFLEXION = { 'gemini-3.5-flash-lite': 'minimal', 'gemini-3.6-flash': 'minimal', 'gemini-3.1-flash-lite': 'minimal', 'gemini-3.8-flash': 'low' };
+  let MODELES = Object.keys(REFLEXION);
+  const DELAI_IA = 45000, DELAI_IMAGE = 25000;
+  const HAUTEUR_PREMIER = 1800; // premier lot plus petit : résultat visible plus vite
+  const HAUTEUR_LOT = 5000;   // hauteur max d'images envoyées par requête
   const HAUTEUR_TUILE = 1300; // hauteur max d'un morceau vu par l'IA
   const LARGEUR_MAX = 1000;
   const PAUSE_MS = 4000;      // pause entre deux requêtes (limite par minute)
@@ -67,8 +70,9 @@
   };
 
   async function chargerImage(url) {
-    let r = await requete({ method: 'GET', url, responseType: 'blob', headers: { Referer: location.origin + '/' } });
-    if (r.status !== 200) r = await requete({ method: 'GET', url, responseType: 'blob' });
+    const opts = { method: 'GET', url, responseType: 'blob', timeout: DELAI_IMAGE };
+    let r = await requete({ ...opts, headers: { Referer: location.origin + '/' } }).catch(() => ({}));
+    if (r.status !== 200) r = await requete(opts).catch(e => { throw new Error('Image du site : ' + e.message.toLowerCase()); });
     if (r.status !== 200 || !r.response) throw new Error('Image refusée (' + r.status + ')');
     return createImageBitmap(r.response);
   }
@@ -106,6 +110,15 @@
     }
     tuiles.push([y0, L.H]);
     return tuiles;
+  }
+
+  function basVide(bmp) {
+    const n = Math.min(24, bmp.height), c = document.createElement('canvas');
+    c.width = bmp.width; c.height = n;
+    c.getContext('2d', { willReadFrequently: true }).drawImage(bmp, 0, n - bmp.height);
+    const L = lecteur(c), fond = L.px(L.W >> 1, n - 1);
+    for (let y = 0; y < n; y += 3) if (L.part(0, y, L.W - 1, y, fond, 36) < 0.997) return false;
+    return true;
   }
 
   // ---------- IA ----------
@@ -152,16 +165,33 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     tuiles.forEach((b64, i) => parts.push({ text: `Morceau ${i} :` }, { inlineData: { mimeType: 'image/jpeg', data: b64 } }));
 
     let derniere = 'Aucun modèle disponible', minute = false;
-    for (const modele of MODELES) {
+    for (const modele of [...MODELES]) {
       if (modelesMorts.has(modele)) continue;
-      let config = { responseMimeType: 'application/json', responseJsonSchema: SCHEMA, thinkingConfig: { thinkingLevel: 'low' } };
+      const nom = modele.replace('gemini-', '');
+      const reflexion = { thinkingConfig: { thinkingLevel: REFLEXION[modele] } };
+      // si Gemini refuse un réglage, on en retire un à la fois
+      const configs = [
+        { ...reflexion, responseMimeType: 'application/json', responseJsonSchema: SCHEMA },
+        { ...reflexion, responseMimeType: 'application/json' },
+        reflexion, {},
+      ];
       for (let essai = 0; essai < 3; essai++) {
-        const r = await requete({
-          method: 'POST',
-          url: `https://generativelanguage.googleapis.com/v1beta/models/${modele}:generateContent`,
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cle },
-          data: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: config }),
-        });
+        const debut = Date.now();
+        const chrono = setInterval(() => etat(`${nom}… ${Math.round((Date.now() - debut) / 1000)} s`), 1000);
+        let r;
+        try {
+          r = await requete({
+            method: 'POST', timeout: DELAI_IA,
+            url: `https://generativelanguage.googleapis.com/v1beta/models/${modele}:generateContent`,
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cle },
+            data: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: configs[0] }),
+          });
+        } catch (e) {
+          // trop lent : modèle suivant, et celui-ci passe en dernier pour la suite
+          derniere = `Gemini ${nom} : ${e.message.toLowerCase()}`;
+          MODELES = MODELES.filter(m => m !== modele).concat(modele);
+          break;
+        } finally { clearInterval(chrono); }
         let j = {};
         try { j = JSON.parse(r.responseText); } catch (e) { /* géré plus bas */ }
         const msg = (j.error && j.error.message) || '';
@@ -174,14 +204,15 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
           const texte = ((cand && cand.content && cand.content.parts) || []).filter(p => !p.thought).map(p => p.text || '').join('');
           try { return lireJSON(texte); } catch (e) { derniere = e.message; continue; }
         }
+        if (r.status === 403 && /free.?tier/i.test(msg)) { const e = new Error('Offre gratuite indisponible pour ce projet Google'); e.fatal = true; throw e; }
         if (/api.?key/i.test(msg) || r.status === 401 || r.status === 403) {
           const e = new Error('Clé Gemini refusée (' + r.status + ')'); e.cle = true; throw e;
         }
         derniere = msg.slice(0, 120) || 'Erreur ' + r.status;
-        if (r.status === 400) { if (config.responseMimeType) { config = {}; continue; } break; }
+        if (r.status === 400) { if (configs.length > 1) { configs.shift(); essai--; continue; } break; }
         if (r.status === 404) { modelesMorts.add(modele); break; }
         if (r.status === 429) {
-          if (/per.?day/i.test(r.responseText)) { modelesMorts.add(modele); derniere = 'Quota gratuit du jour épuisé'; break; }
+          if (/per.?day|limit: 0\b/i.test(r.responseText)) { modelesMorts.add(modele); derniere = 'Quota gratuit du jour épuisé'; break; }
           minute = true; derniere = 'Limite Gemini par minute atteinte'; break;
         }
         await pause(3000 * (essai + 1)); // 500, 503…
@@ -315,7 +346,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
 
   // ---------- Traitement d'un lot ----------
   const versBlob = cv => new Promise((ok, ko) => cv.toBlob(b => (b ? ok(b) : ko(new Error('Image trop grande'))), 'image/jpeg', 0.92));
-  const versB64 = cv => cv.toDataURL('image/jpeg', 0.85).split(',')[1];
+  const versB64 = cv => cv.toDataURL('image/jpeg', 0.75).split(',')[1];
   const toile = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 
   async function traiter(lot) {
@@ -412,7 +443,9 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
             p.fini = true; throw e;
           }
           const hp = p.bmp.height * Math.min(LARGEUR_MAX, p.bmp.width) / p.bmp.width;
-          if (lot.length && h + hp > (faites ? HAUTEUR_LOT : HAUTEUR_PREMIER)) break;
+          const max = faites ? HAUTEUR_LOT : HAUTEUR_PREMIER;
+          // on ne s'arrête qu'entre deux images dont le bord est vide, sinon une bulle serait coupée
+          if (lot.length && h + hp > max && (h + hp > max * 2.5 || basVide(lot[lot.length - 1].bmp))) break;
           lot.push(p); h += hp;
         }
         const appel = await traiter(lot);
@@ -423,7 +456,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
         if (e.passer) { lot.forEach(p => { p.fini = true; }); etat(e.message + ', je continue', 3000); continue; }
         if (e.cle) { GM_setValue('cle', ''); arreter(e.message + '. Touche FR pour la ressaisir.'); break; }
         if (e.attendre && echecs < 4) { echecs++; etat('Limite Gemini, reprise dans 30 s…'); await pause(30000); continue; }
-        if (++echecs >= 3 || /Quota/.test(e.message)) { arreter(e.message); break; }
+        if (++echecs >= 3 || e.fatal || /Quota/.test(e.message)) { arreter(e.message); break; }
         etat(e.message, 3000); await pause(3000);
       }
     }
@@ -450,7 +483,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
   <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.1</small></div>`;
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.2</small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
