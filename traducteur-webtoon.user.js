@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      1.4.0
+// @version      2.0.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -25,13 +25,12 @@
   const LANGUE = 'français';
   const SELECTEUR = '.read-content img';
   // Essayés dans l'ordre : si un modèle est épuisé ou retiré, on passe au suivant.
-  // Les plus rapides d'abord ; la valeur est le niveau de réflexion le plus bas accepté.
-  const REFLEXION = { 'gemini-3.5-flash-lite': 'minimal', 'gemini-3.6-flash': 'minimal', 'gemini-3.1-flash-lite': 'minimal', 'gemini-3.8-flash': 'low' };
+  // Le meilleur compromis d'abord ; la valeur est le niveau de réflexion le plus bas accepté.
+  const REFLEXION = { 'gemini-3.6-flash': 'minimal', 'gemini-3.5-flash-lite': 'minimal', 'gemini-3.1-flash-lite': 'minimal', 'gemini-3.8-flash': 'low' };
   let MODELES = Object.keys(REFLEXION);
-  const DELAI_IA = 30000, DELAI_IMAGE = 25000;
-  const HAUTEUR_PREMIER = 1800; // premier lot plus petit : résultat visible plus vite
+  const DELAI_IA = 25000, DELAI_IMAGE = 25000;
+  const HAUTEUR_PREMIER = 3000; // premier lot plus petit : résultat visible plus vite
   const HAUTEUR_LOT = 5000;   // hauteur max d'images envoyées par requête
-  const HAUTEUR_TUILE = 1300; // hauteur max d'un morceau vu par l'IA
   const LARGEUR_MAX = 1000;
   const EN_PARALLELE = 3;     // groupes traduits en même temps
   const AVANCE_ECRANS = 12;   // écrans traduits en avance pendant la lecture
@@ -70,12 +69,23 @@
     return new URL((lazy || img.getAttribute('src') || '').trim(), location.href).href;
   };
 
+  // Le serveur d'images répond « erreur 500 » si on va trop vite : 3 à la fois, et on réessaie.
+  let imagesEnCours = 0; const fileImages = [];
   async function chargerImage(url) {
-    const opts = { method: 'GET', url, responseType: 'blob', timeout: DELAI_IMAGE };
-    let r = await requete({ ...opts, headers: { Referer: location.origin + '/' } }).catch(() => ({}));
-    if (r.status !== 200) r = await requete(opts).catch(e => { throw new Error('Image du site : ' + e.message.toLowerCase()); });
-    if (r.status !== 200 || !r.response) throw new Error('Image refusée (' + r.status + ')');
-    return createImageBitmap(r.response);
+    if (imagesEnCours >= 3) await new Promise(ok => fileImages.push(ok));
+    imagesEnCours++;
+    try {
+      let statut = 0;
+      for (let essai = 0; essai < 5; essai++) {
+        if (essai) await pause(400 * 2 ** essai);
+        const opts = { method: 'GET', url, responseType: 'blob', timeout: DELAI_IMAGE };
+        if (essai % 2 === 0) opts.headers = { Referer: location.origin + '/' };
+        const rep = await requete(opts).catch(() => ({ status: 0 }));
+        statut = rep.status;
+        if (statut === 200 && rep.response) { const bmp = await createImageBitmap(rep.response).catch(() => null); if (bmp) return bmp; }
+      }
+      throw new Error('Image du site indisponible (' + (statut || 'délai') + ')');
+    } finally { imagesEnCours--; const f = fileImages.shift(); if (f) f(); }
   }
 
   // ---------- Lecture des pixels ----------
@@ -97,22 +107,6 @@
     return { W, H, d, img, px, proche, part };
   }
 
-  // Coupe la bande sur des lignes unies, pour ne jamais trancher une bulle.
-  function couper(L) {
-    const unie = y => L.part(0, y, L.W - 1, y, L.px(L.W >> 1, y), 36) > 0.985;
-    const tuiles = [];
-    let y0 = 0;
-    while (L.H - y0 > HAUTEUR_TUILE) {
-      let coupe = 0;
-      for (let y = y0 + HAUTEUR_TUILE; y > y0 + HAUTEUR_TUILE * 0.45; y -= 2) if (unie(y)) { coupe = y; break; }
-      // Pas de ligne unie : on fait se chevaucher les morceaux.
-      if (coupe) { tuiles.push([y0, coupe]); y0 = coupe; }
-      else { tuiles.push([y0, y0 + HAUTEUR_TUILE]); y0 += HAUTEUR_TUILE - 300; }
-    }
-    tuiles.push([y0, L.H]);
-    return tuiles;
-  }
-
   function basVide(bmp) {
     const n = Math.min(24, bmp.height), c = document.createElement('canvas');
     c.width = bmp.width; c.height = n;
@@ -125,15 +119,7 @@
   // ---------- IA ----------
   const SCHEMA = {
     type: 'array',
-    items: {
-      type: 'object',
-      properties: {
-        morceau: { type: 'integer' },
-        box_2d: { type: 'array', items: { type: 'integer' }, minItems: 4, maxItems: 4 },
-        texte: { type: 'string' },
-      },
-      required: ['morceau', 'box_2d', 'texte'],
-    },
+    items: { type: 'object', properties: { n: { type: 'integer' }, vo: { type: 'string' }, fr: { type: 'string' } }, required: ['n', 'vo', 'fr'] },
   };
 
   let contexte = [];
@@ -141,17 +127,17 @@
 
   function consigne(n) {
     const titre = (document.querySelector('h1') || {}).textContent || document.title;
-    return `Tu es traducteur professionnel de webtoons. Voici ${n} morceaux consécutifs du chapitre « ${titre.trim()} », numérotés de 0 à ${n - 1}, dans l'ordre de lecture.
-Repère chaque bulle, cartouche ou pensée et traduis-la en ${LANGUE} naturel et oral.
-Règles :
-- une entrée par bulle, en regroupant toutes ses lignes ;
-- "box_2d" = [ymin, xmin, ymax, xmax] de 0 à 1000 par rapport au morceau, serré autour du TEXTE d'origine et non de la bulle ;
-- traductions concises, qui tiennent dans la bulle ;
-- garde les noms propres, et le même tutoiement ou vouvoiement entre deux personnages ;
-- ignore les onomatopées dessinées, les logos, les adresses de sites et les crédits ;
-- si un morceau n'a pas de texte, ne renvoie rien pour lui.
-Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"}, ou [] s'il n'y a rien.` +
-      (contexte.length ? `\nRépliques précédentes, pour la cohérence :\n${contexte.join('\n')}` : '');
+    return `Tu es le traducteur attitré d'un webtoon publié en ${LANGUE}. Série et chapitre : « ${titre.trim()} ».
+Tu reçois une planche d'extraits découpés dans les pages, numérotés de 1 à ${n} (numéro rouge au-dessus de chaque extrait), dans l'ordre de lecture.
+Pour chaque numéro, recopie d'abord dans "vo" le texte exact que tu lis, en entier, puis traduis-le dans "fr" en ${LANGUE} :
+- comme un vrai dialogue de BD : naturel, vivant, jamais mot à mot ;
+- fidèle au sens, au ton et au niveau de langue, avec les bons accents et la bonne ponctuation ;
+- concis, car le texte doit tenir dans la bulle d'origine ;
+- noms propres inchangés, tutoiement ou vouvoiement cohérent d'une réplique à l'autre ;
+- les extraits se suivent : sers-toi du contexte pour les pronoms et les phrases coupées entre deux bulles.
+Beaucoup d'extraits sont de simples morceaux de dessin : n'invente jamais de texte. Mets "vo": "" et "fr": "" si l'extrait est un morceau de dessin sans texte, une onomatopée décorative, un logo, une adresse de site ou un crédit.
+Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1, "vo": "…", "fr": "…"}].` +
+      (contexte.length ? `\nRépliques juste avant, pour la cohérence :\n${contexte.join('\n')}` : '');
   }
 
   function lireJSON(t) {
@@ -160,10 +146,10 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     return JSON.parse(t.slice(a, b + 1));
   }
 
-  async function demanderIA(tuiles) {
+  async function demanderIA(planches, nombre) {
     const cle = GM_getValue('cle', '');
-    const parts = [{ text: consigne(tuiles.length) }];
-    tuiles.forEach((b64, i) => parts.push({ text: `Morceau ${i} :` }, { inlineData: { mimeType: 'image/jpeg', data: b64 } }));
+    const parts = [{ text: consigne(nombre) }];
+    planches.forEach(b64 => parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } }));
 
     let derniere = 'Aucun modèle disponible', minute = false;
     for (const modele of [...MODELES]) {
@@ -221,6 +207,117 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     const e = new Error(derniere); e.attendre = minute; throw e;
   }
 
+  // ---------- Repérage local du texte ----------
+  // Maximum glissant en temps constant (van Herk), horizontal puis vertical.
+  function dilater(src, w, h, r) {
+    const k = 2 * r + 1, passe = (a, n, m, pasN, pasM) => {
+      const out = new Float32Array(a.length), L = n + 2 * r, g = new Float32Array(L), d = new Float32Array(L);
+      for (let j = 0; j < m; j++) {
+        const o = j * pasM, v = i => (i < r || i >= n + r ? -1e9 : a[o + (i - r) * pasN]);
+        for (let i = 0; i < L; i++) { const x = v(i); g[i] = i % k ? Math.max(g[i - 1], x) : x; }
+        for (let i = L - 1; i >= 0; i--) { const x = v(i); d[i] = i === L - 1 || (i + 1) % k === 0 ? x : Math.max(d[i + 1], x); }
+        for (let i = 0; i < n; i++) out[o + i * pasN] = Math.max(d[i], g[i + 2 * r]);
+      }
+      return out;
+    };
+    return passe(passe(src, w, h, 1, w), h, w, w, 1);
+  }
+  const oppose = a => { const o = new Float32Array(a.length); for (let i = 0; i < a.length; i++) o[i] = -a[i]; return o; };
+
+  function mediane(t) { if (!t.length) return 0; const s = [...t].sort((a, b) => a - b); return s[s.length >> 1]; }
+
+  // Renvoie les blocs de texte de la bande : { x0, y0, x1, y1, sens (-1 foncé, 1 clair), uni, hl }
+  function reperer(L) {
+    const { W, H, d } = L, ech = W / 720, lum = new Float32Array(W * H);
+    for (let i = 0, j = 0; i < lum.length; i++, j += 4) lum[i] = d[j] * 0.3 + d[j + 1] * 0.59 + d[j + 2] * 0.11;
+    const r = Math.round(9 * ech), blocs = [];
+    for (const sens of [-1, 1]) {
+      const a = sens < 0 ? lum : oppose(lum);
+      const ferme = oppose(dilater(oppose(dilater(a, W, H, r)), W, H, r));
+      // seuil bas pour les textes fins, seuil haut pour détacher les lettres d'un décor chargé
+      for (const seuil of [45, 95]) {
+      const m = new Uint8Array(W * H);
+      for (let i = 0; i < m.length; i++) if (ferme[i] - a[i] > seuil) m[i] = 1;
+      const { out } = morceaux(m, W, H, lum);
+      const c = out.filter(c => {
+        c.h = c.y1 - c.y0 + 1; c.w = c.x1 - c.x0 + 1; c.g = c.s / c.n;
+        return c.h >= 7 * ech && c.h <= 64 * ech && c.w <= 90 * ech && c.w >= 2 && c.n >= 10 * ech && c.n > c.w * c.h * 0.12;
+      }).sort((p, q) => p.x0 - q.x0);
+      // lettres -> lignes
+      const pere = c.map((_, i) => i), rac = i => { while (pere[i] !== i) i = pere[i] = pere[pere[i]]; return i; };
+      const parY = new Map(), cas = 64;
+      c.forEach((p, i) => { for (let y = p.y0 / cas | 0; y <= (p.y1 / cas | 0); y++) { if (!parY.has(y)) parY.set(y, []); parY.get(y).push(i); } });
+      for (const liste of parY.values()) for (let u = 0; u < liste.length; u++) for (let v = u + 1; v < liste.length; v++) {
+        const p = c[liste[u]], q = c[liste[v]], hm = Math.max(p.h, q.h), hn = Math.min(p.h, q.h);
+        const dx = Math.max(p.x0, q.x0) - Math.min(p.x1, q.x1);
+        if (q.x0 - p.x0 > 160 * ech) break;
+        if (dx > hm * 1.1 || hm > hn * 2.3 || Math.abs(p.g - q.g) > 55) continue;
+        if (Math.min(p.y1, q.y1) - Math.max(p.y0, q.y0) < hn * 0.55) continue;
+        pere[rac(liste[u])] = rac(liste[v]);
+      }
+      const groupes = new Map();
+      c.forEach((p, i) => { const k = rac(i); if (!groupes.has(k)) groupes.set(k, []); groupes.get(k).push(p); });
+      const lignes = [...groupes.values()].map(g => ({
+        c: g, x0: Math.min(...g.map(p => p.x0)), y0: Math.min(...g.map(p => p.y0)), x1: Math.max(...g.map(p => p.x1)), y1: Math.max(...g.map(p => p.y1)), h: mediane(g.map(p => p.h)),
+      })).filter(l => l.y1 - l.y0 < l.h * 2.6);
+      // lignes -> blocs
+      lignes.sort((p, q) => p.y0 - q.y0);
+      const pl = lignes.map((_, i) => i), rl = i => { while (pl[i] !== i) i = pl[i]; return i; };
+      for (let u = 0; u < lignes.length; u++) for (let v = u + 1; v < lignes.length; v++) {
+        const p = lignes[u], q = lignes[v], hm = Math.max(p.h, q.h);
+        if (q.y0 - p.y1 > 80 * ech) break;
+        if (q.y0 - p.y1 > hm * 1.25 || hm > Math.min(p.h, q.h) * 1.7) continue;
+        const rec = Math.min(p.x1, q.x1) - Math.max(p.x0, q.x0);
+        if (rec < Math.min(p.x1 - p.x0, q.x1 - q.x0) * 0.5) continue;
+        pl[rl(u)] = rl(v);
+      }
+      const gb = new Map();
+      lignes.forEach((l, i) => { const k = rl(i); if (!gb.has(k)) gb.set(k, []); gb.get(k).push(l); });
+      for (const ls of gb.values()) {
+        const cs = ls.flatMap(l => l.c), b = { sens, x0: Math.min(...ls.map(l => l.x0)), y0: Math.min(...ls.map(l => l.y0)), x1: Math.max(...ls.map(l => l.x1)), y1: Math.max(...ls.map(l => l.y1)) };
+        const hs = cs.map(p => p.h); b.hl = mediane(hs.filter(v => v > mediane(hs) * 0.6)); b.n = cs.length;
+        if (cs.length < 3 || b.x1 - b.x0 < b.hl * 1.3) continue;
+        // fond : pixels du cadre élargi qui ne sont pas des lettres
+        const p = Math.round(b.hl * 0.6), f = [];
+        for (let y = Math.max(0, b.y0 - p); y <= Math.min(H - 1, b.y1 + p); y += 2) for (let x = Math.max(0, b.x0 - p); x <= Math.min(W - 1, b.x1 + p); x += 2) if (ferme[y * W + x] - a[y * W + x] < 12) f.push(lum[y * W + x]);
+        const med = mediane(f); b.fond = med;
+        b.lisse = f.filter(v => Math.abs(v - med) < 22).length / (f.length || 1);
+        b.gris = cs.reduce((t, q) => t + q.g, 0) / cs.length;
+        b.uni = b.lisse > 0.8;
+        const grandes = cs.filter(q => q.h > b.hl * 0.6);
+        const ecartH = Math.sqrt(grandes.reduce((t, q) => t + (q.h - b.hl) ** 2, 0) / grandes.length) / b.hl;
+        const align = mediane(ls.map(l => { const g = l.c.filter(q => q.h > b.hl * 0.6), bas = mediane(g.map(q => q.y1)); return g.length ? g.filter(q => Math.abs(q.y1 - bas) < b.hl * 0.22).length / g.length : 0; }));
+        b.ecartH = ecartH; b.align = align;
+        b.plein = cs.reduce((t, q) => t + q.w * q.h, 0) / ((b.x1 - b.x0 + 1) * (b.y1 - b.y0 + 1));
+        if ((b.gris - med) * sens < (b.uni ? 85 : 45) || b.plein < (cs.length >= 12 && align > 0.9 ? 0.18 : 0.28)) continue;
+        const ok = b.uni ? grandes.length >= 2 && ecartH < 0.45 : grandes.length >= 5 && ecartH < 0.33 && align > 0.55 && ls.some(l => l.x1 - l.x0 > b.hl * 2.5);
+        if (ok) blocs.push(b);
+      }
+      }
+    }
+    // un trait du dessin peut couper une ligne en deux : on recolle les morceaux
+    for (let u = 0; u < blocs.length; u++) for (let v = blocs.length - 1; v > u; v--) {
+      const p = blocs[u], q = blocs[v];
+      if (p.sens !== q.sens || (p.uni && q.uni) || Math.min(p.align, q.align) < 0.9 || Math.max(p.ecartH, q.ecartH) > 0.25 || Math.abs(p.gris - q.gris) > 25 || Math.abs((p.y1 - p.y0) - (q.y1 - q.y0)) > p.hl * 0.8 || Math.max(p.hl, q.hl) > Math.min(p.hl, q.hl) * 1.5) continue;
+      const gap = Math.max(p.x0, q.x0) - Math.min(p.x1, q.x1), rec = Math.min(p.y1, q.y1) - Math.max(p.y0, q.y0);
+      if (gap > p.hl * 5 || rec < Math.min(p.y1 - p.y0, q.y1 - q.y0) * 0.6) continue;
+      Object.assign(p, { x0: Math.min(p.x0, q.x0), y0: Math.min(p.y0, q.y0), x1: Math.max(p.x1, q.x1), y1: Math.max(p.y1, q.y1), n: p.n + q.n, uni: false, hl: Math.max(p.hl, q.hl) });
+      blocs.splice(v, 1);
+    }
+    // même texte vu clair ET foncé (lettre + contour) : on garde le coeur des lettres
+    const garde = blocs.filter(b => !blocs.some(o => {
+      if (o === b) return false;
+      const ix = Math.min(b.x1, o.x1) - Math.max(b.x0, o.x0), iy = Math.min(b.y1, o.y1) - Math.max(b.y0, o.y0);
+      if (ix <= 0 || iy <= 0) return false;
+      const sb = (b.x1 - b.x0) * (b.y1 - b.y0), so = (o.x1 - o.x0) * (o.y1 - o.y0);
+      if (ix * iy < Math.min(sb, so) * 0.5) return false;
+      const note = z => Math.min(z.n, 40) * (z.uni ? 2 : 1) * (1.2 - z.ecartH) * z.align * Math.min(1, Math.abs(z.gris - z.fond) / 90);
+      const nb = note(b), no = note(o);
+      return no > nb || (no === nb && blocs.indexOf(o) < blocs.indexOf(b));
+    }));
+    return garde.sort((p, q) => p.y0 - q.y0);
+  }
+
   // ---------- Effacement et réécriture ----------
   // Comic Neue Bold, © The Comic Neue Project Authors, licence SIL Open Font 1.1
   const URL_POLICE = 'https://cdn.jsdelivr.net/npm/@fontsource/comic-neue@6.0.0/files/comic-neue-latin-700-normal.woff2';
@@ -237,28 +334,12 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     return policePrete;
   }
 
-  // Maximum glissant (rayon r) horizontal puis vertical ; sur -v on obtient le minimum.
-  function dilater(src, w, h, r) {
-    const a = new Float32Array(src.length), b = new Float32Array(src.length);
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      let m = -1e9; const fin = Math.min(w - 1, x + r);
-      for (let k = Math.max(0, x - r); k <= fin; k++) { const v = src[y * w + k]; if (v > m) m = v; }
-      a[y * w + x] = m;
-    }
-    for (let y = 0; y < h; y++) {
-      const d = Math.max(0, y - r), f = Math.min(h - 1, y + r);
-      for (let x = 0; x < w; x++) { let m = -1e9; for (let k = d; k <= f; k++) { const v = a[k * w + x]; if (v > m) m = v; } b[y * w + x] = m; }
-    }
-    return b;
-  }
-  const oppose = a => a.map(v => -v);
-
   // Traits fins (lettres et leur contour) : plus sombres ou plus clairs que leur voisinage.
-  function traits(lum, w, h, r, sens) {
+  function traits(lum, w, h, r, sens, seuil = 34) {
     const ferme = oppose(dilater(oppose(dilater(lum, w, h, r)), w, h, r));
     const ouvre = dilater(oppose(dilater(oppose(lum), w, h, r)), w, h, r);
     const m = new Uint8Array(w * h);
-    for (let i = 0; i < m.length; i++) if ((sens <= 0 && ferme[i] - lum[i] > 34) || (sens >= 0 && lum[i] - ouvre[i] > 34)) m[i] = 1;
+    for (let i = 0; i < m.length; i++) if ((sens <= 0 && ferme[i] - lum[i] > seuil) || (sens >= 0 && lum[i] - ouvre[i] > seuil)) m[i] = 1;
     return m;
   }
 
@@ -358,22 +439,10 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     const boite = { x0: b.x0 - X0, y0: b.y0 - Y0, x1: b.x1 - X0, y1: b.y1 - Y0 };
     const dans = (c, m, z) => { const cx = (c.x0 + c.x1) / 2, cy = (c.y0 + c.y1) / 2; return cx > z.x0 - m && cx < z.x1 + m && cy > z.y0 - m && cy < z.y1 + m; };
 
-    // fond uni dans le cadre ? alors on sait si les lettres sont plus claires (1) ou plus foncées (-1) ; 0 = dessin
-    let sens = 0;
-    {
-      const hist = new Float32Array(32); let n = 0;
-      for (let y = boite.y0; y < boite.y1; y++) for (let x = boite.x0; x < boite.x1; x++) { hist[lum[y * w + x] >> 3]++; n++; }
-      let k = 0, best = 0;
-      for (let i = 0; i < 32; i++) { const v = hist[i] + (hist[i - 1] || 0) + (hist[i + 1] || 0) + (hist[i - 2] || 0) + (hist[i + 2] || 0); if (v > best) { best = v; k = i; } }
-      if (best > n * 0.5) {
-        let plus = 0, moins = 0;
-        for (let i = 0; i < 32; i++) { if (i > k + 5) plus += hist[i]; if (i < k - 5) moins += hist[i]; }
-        if (plus > moins * 3) sens = 1; else if (moins > plus * 3) sens = -1;
-      }
-    }
+    const sens = b.lisse > 0.93 ? b.sens : 0; // 0 = texte posé sur le dessin
     let seg, pris, hl;
     for (const r of [9, 20]) { // 2e passe pour les très grosses lettres
-      seg = morceaux(traits(lum, w, h, r, sens), w, h, lum);
+      seg = morceaux(traits(lum, w, h, r, b.sens, sens ? 34 : 55), w, h, lum);
       const lettre = c => c.y1 - c.y0 < bh * 1.3 + 8 && c.x1 - c.x0 < Math.max(bw * 1.1, 60) && c.x0 > 0 && c.y0 > 0 && c.x1 < w - 1 && c.y1 < h - 1;
       pris = seg.out.filter(c => lettre(c) && dans(c, 4, boite));
       const hs = pris.filter(c => c.n > 12).map(c => c.y1 - c.y0 + 1).sort((p, q) => p - q);
@@ -398,7 +467,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     const mg = sens ? 3 : Math.max(6, Math.min(14, bh * 0.3)); // sur un dessin, marge plus large
     const bx0 = Math.round(Math.max(0, boite.x0 - mg)), bx1 = Math.round(Math.min(w - 1, boite.x1 + mg)), by0 = Math.round(Math.max(0, boite.y0 - mg)), by1 = Math.round(Math.min(h - 1, boite.y1 + mg));
     for (let y = by0; y <= by1; y++) for (let x = bx0; x <= bx1; x++) { const id = seg.lab[y * w + x]; if (id && !ids.has(id)) dedans.set(id, (dedans.get(id) || 0) + 1); }
-    const partiel = new Set([...dedans].filter(([id, n]) => n > seg.out[id - 1].n * 0.25).map(e => e[0]));
+    const partiel = new Set([...dedans].filter(([id, n]) => !sens || n > seg.out[id - 1].n * 0.25).map(e => e[0]));
     let ex0 = w, ey0 = h, ex1 = 0, ey1 = 0, tot = 0;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const i = y * w + x, id = seg.lab[i]; if (!id) continue;
@@ -410,15 +479,10 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
       for (let y = by0; y <= by1; y++) m.fill(1, y * w + bx0, y * w + bx1 + 1);
     }
 
-    // texte clair ou foncé ? le coeur des lettres comparé à leur bord
-    const gros = dilater(m, w, h, 1); let co = 0, cn = 0, bo = 0, bn = 0;
-    for (let i = 0; i < m.length; i++) { if (gros[i] && !m[i]) { bo += lum[i]; bn++; } }
-    const coeur = oppose(dilater(oppose(m), w, h, 1));
-    for (let i = 0; i < m.length; i++) if (coeur[i]) { co += lum[i]; cn++; }
-    const bord = bn ? bo / bn : 255;
-    const clair = sens ? sens > 0 : cn > 20 ? co / cn > bord : bord < 128;
+    const clair = b.sens > 0;
+    if (b.hl) hl = b.hl;
 
-    const masque = Uint8Array.from(dilater(m, w, h, sens ? 4 : 3));
+    const masque = Uint8Array.from(dilater(m, w, h, sens ? 4 : 5));
     reconstruire(rgb, masque, w, h);
     for (let i = 0; i < masque.length; i++) if (masque[i]) {
       const s = (((i / w) | 0) + Y0) * L.W * 4 + (i % w + X0) * 4;
@@ -520,7 +584,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
       if (choix) { ctx.font = POLICE(choix.t); choix.ls = equilibrer(ctx, mots, choix.z || z, choix.t, choix.ls); }
       if (!choix) { ctx.font = POLICE(11); choix = { t: 11, ls: [mots.join(' ')] }; }
       ctx.font = POLICE(choix.t);
-      const contour = z.surDessin || choix.deborde || (z.clair ? z.fond > 110 : z.fond < 150);
+      const contour = z.surDessin || z.b.lisse < 0.65 || choix.deborde || (z.clair ? z.fond > 110 : z.fond < 150);
       const inter = choix.t * 1.12, x = z.X0 + z.cx;
       let y = z.Y0 + z.cy - (choix.ls.length - 1) * inter / 2;
       for (const l of choix.ls) {
@@ -541,6 +605,33 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     GM_setValue('index', idx);
   }
 
+  // ---------- Planches d'extraits numérotés ----------
+  function planches(bande, blocs) {
+    const LARG = 1000, HAUT = 1400, out = [];
+    let c = null, ctx, x = 0, y = 0, rang = 0;
+    const fermer = () => {
+      if (!c) return;
+      const f = toile(LARG, Math.max(64, Math.min(HAUT, y + rang + 8)));
+      f.getContext('2d').drawImage(c, 0, 0); out.push(versB64(f)); c = null;
+    };
+    const ouvrir = () => { c = toile(LARG, HAUT); ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, LARG, HAUT); x = 8; y = 8; rang = 0; };
+    blocs.forEach((b, i) => {
+      const m = Math.round(b.hl * 0.9 + 4);
+      const x0 = Math.max(0, b.x0 - m), y0 = Math.max(0, b.y0 - m), w = Math.min(bande.width, b.x1 + m) - x0, h = Math.min(bande.height, b.y1 + m) - y0;
+      const e = Math.min(Math.max(0.6, Math.min(1.7, 24 / b.hl)), (LARG - 16) / w, (HAUT - 60) / h), W = Math.round(w * e), H = Math.round(h * e);
+      if (!c) ouvrir();
+      if (x + W > LARG - 8) { x = 8; y += rang + 10; rang = 0; }
+      if (y + H + 34 > HAUT) { fermer(); ouvrir(); }
+      ctx.fillStyle = '#d00'; ctx.font = '700 24px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      ctx.fillText(String(i + 1), x, y);
+      ctx.drawImage(bande, x0, y0, w, h, x, y + 28, W, H);
+      ctx.strokeStyle = '#d00'; ctx.lineWidth = 2; ctx.strokeRect(x, y + 28, W, H);
+      x += Math.max(W, 40) + 14; rang = Math.max(rang, H + 28);
+    });
+    fermer();
+    return out;
+  }
+
   // ---------- Traitement d'un lot ----------
   const versBlob = cv => new Promise((ok, ko) => cv.toBlob(b => (b ? ok(b) : ko(new Error('Image trop grande'))), 'image/jpeg', 0.92));
   const versB64 = cv => cv.toDataURL('image/jpeg', 0.75).split(',')[1];
@@ -555,32 +646,22 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     for (const p of lot) ctx.drawImage(p.bmp, 0, p.y, W, p.h);
     const L = lecteur(bande);
 
-    const cle = lot.map(p => p.url.split('/').pop()).join('|');
+    const cle = '2:' + lot.map(p => p.url.split('/').pop()).join('|');
     let bulles = memoire()[cle];
     if (!bulles) {
-      const vide = ([a, b]) => { const c = L.px(W >> 1, a); for (let k = a; k < b; k += 5) if (L.part(0, k, W - 1, k, c, 30) < 0.995) return false; return true; };
-      const tuiles = couper(L).filter(t => !vide(t)); // inutile d'envoyer du blanc
-      const images = tuiles.map(([a, b]) => {
-        const t = toile(W, b - a); t.getContext('2d').drawImage(bande, 0, a, W, b - a, 0, 0, W, b - a);
-        return versB64(t);
-      });
-      const rep = images.length ? await demanderIA(images) : [];
+      await pause(0);
+      const blocs = reperer(L);
       bulles = [];
-      for (const r of rep) {
-        const t = tuiles[r.morceau];
-        if (!t || !Array.isArray(r.box_2d) || r.box_2d.length !== 4 || !String(r.texte || '').trim()) continue;
-        const [y0, x0, y1, x1] = r.box_2d.map(v => Math.max(0, Math.min(1000, +v || 0)) / 1000), th = t[1] - t[0];
-        const b = {
-          x0: Math.round(x0 * (W - 1)), x1: Math.round(x1 * (W - 1)),
-          y0: Math.round(t[0] + y0 * (th - 1)), y1: Math.round(t[0] + y1 * (th - 1)), texte: String(r.texte).trim(),
-        };
-        if (b.x1 - b.x0 < 8 || b.y1 - b.y0 < 8) continue;
-        // doublon dû au chevauchement de deux morceaux
-        const double = bulles.some(o => {
-          const ix = Math.min(b.x1, o.x1) - Math.max(b.x0, o.x0), iy = Math.min(b.y1, o.y1) - Math.max(b.y0, o.y0);
-          return ix > 0 && iy > 0 && ix * iy > 0.4 * Math.min((b.x1 - b.x0) * (b.y1 - b.y0), (o.x1 - o.x0) * (o.y1 - o.y0));
-        });
-        if (!double) bulles.push(b);
+      if (blocs.length) {
+        const rep = await demanderIA(planches(bande, blocs), blocs.length);
+        for (const { n, vo, fr } of rep) {
+          const b = blocs[n - 1], texte = String(fr || '').trim();
+          if (!b || !/[\p{L}\p{N}!?]/u.test(texte) || bulles.some(o => o.n === n)) continue;
+          // le texte lu doit correspondre au nombre de lettres repérées, sinon c'est du dessin
+          const lu = (String(vo || '').match(/[\p{L}\p{N}!?]/gu) || []).length;
+          if (lu < 2 || lu < b.n * 0.15 || lu > b.n * 4 + 6) continue;
+          bulles.push({ n, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: b.lisse, hl: b.hl, texte });
+        }
       }
       memoriser(cle, bulles);
     }
@@ -630,11 +711,11 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
         p.charge = null;
         if (lot.length) break;
         p.rates = (p.rates || 0) + 1;
-        if (p.rates > 2) p.pris = p.fini = true; // image cassée : on la laisse telle quelle
+        if (p.rates > 3) p.pris = p.fini = true; // image cassée : on la laisse telle quelle
         throw e;
       }
       const hp = p.bmp.height * Math.min(LARGEUR_MAX, p.bmp.width) / p.bmp.width;
-      if (lot.length && h + hp > max && (h + hp > max * 2.5 || basVide(lot[lot.length - 1].bmp))) break;
+      if (lot.length && h + hp > max && (h + hp > max * 1.8 || basVide(lot[lot.length - 1].bmp))) break;
       lot.push(p); h += hp;
     }
     return lot;
@@ -672,7 +753,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
       etat(Date.now() < noteFin ? note : vols && visible ? `Traduction… ${faites}/${pages.length}` : '');
 
       if (i < 0 || pos[i].top > limite || vols >= simultanes || Date.now() < reprise) { await pause(200); continue; }
-      for (let k = i, n = 0; k < pages.length && n < 6; k++, n++) if (!pages[k].pris) precharger(pages[k]);
+      for (let k = i, n = 0; k < pages.length && n < 4; k++, n++) if (!pages[k].pris) precharger(pages[k]);
       try { lancer(await preparerLot(i)); } catch (e) {
         noter(e.message); await pause(1500);
       }
@@ -700,7 +781,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
   <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.4</small></div>`;
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 2.0</small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
