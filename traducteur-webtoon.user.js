@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      1.0.0
+// @version      1.1.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
-// @match        https://mangadna.com/manga/*/*
-// @match        https://www.mangadna.com/manga/*/*
+// @match        https://mangadna.com/*
+// @match        https://www.mangadna.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -13,7 +13,8 @@
 // @connect      generativelanguage.googleapis.com
 // @downloadURL  https://raw.githubusercontent.com/moussnoir/traducteur-webtoon/main/traducteur-webtoon.user.js
 // @updateURL    https://raw.githubusercontent.com/moussnoir/traducteur-webtoon/main/traducteur-webtoon.user.js
-// @run-at       document-idle
+// @run-at       document-start
+// @noframes
 // ==/UserScript==
 
 (function () {
@@ -24,6 +25,7 @@
   const SELECTEUR = '.read-content img';
   // Essayés dans l'ordre : si un modèle est épuisé ou retiré, on passe au suivant.
   const MODELES = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+  const HAUTEUR_PREMIER = 3000; // premier lot plus petit : résultat visible plus vite
   const HAUTEUR_LOT = 7000;   // hauteur max d'images envoyées par requête
   const HAUTEUR_TUILE = 1300; // hauteur max d'un morceau vu par l'IA
   const LARGEUR_MAX = 1000;
@@ -31,7 +33,21 @@
   const AVANCE_ECRANS = 4;    // écrans traduits en avance pendant la lecture
   const CHAPITRES_EN_MEMOIRE = 40;
 
-  if (!/\/manga\/[^/]+\/[^/]+/.test(location.pathname) || /\/manga\/page\//.test(location.pathname)) return;
+  const estChapitre = /^\/manga\/[^/]+\/[^/]+/.test(location.pathname) && !/^\/manga\/page\//.test(location.pathname);
+
+  // Le site a des pubs qui piègent chaque appui. On passe avant elles : tout ce qui touche
+  // notre bouton est intercepté ici et n'atteint jamais la page (la clé tapée non plus).
+  const hote = document.createElement('div');
+  const ombre = hote.attachShadow({ mode: 'closed' });
+  let action = () => {};
+  ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'click', 'auxclick',
+    'keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'paste', 'focusin', 'focusout'].forEach(type => {
+    window.addEventListener(type, e => {
+      if (e.target !== hote) return;
+      e.stopImmediatePropagation();
+      if (type === 'click') action(ombre.elementFromPoint(e.clientX, e.clientY));
+    }, { capture: true, passive: true });
+  });
 
   const pause = ms => new Promise(r => setTimeout(r, ms));
 
@@ -51,7 +67,8 @@
   };
 
   async function chargerImage(url) {
-    const r = await requete({ method: 'GET', url, responseType: 'blob', headers: { Referer: location.origin + '/' } });
+    let r = await requete({ method: 'GET', url, responseType: 'blob', headers: { Referer: location.origin + '/' } });
+    if (r.status !== 200) r = await requete({ method: 'GET', url, responseType: 'blob' });
     if (r.status !== 200 || !r.response) throw new Error('Image refusée (' + r.status + ')');
     return createImageBitmap(r.response);
   }
@@ -134,10 +151,10 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     const parts = [{ text: consigne(tuiles.length) }];
     tuiles.forEach((b64, i) => parts.push({ text: `Morceau ${i} :` }, { inlineData: { mimeType: 'image/jpeg', data: b64 } }));
 
-    let derniere = 'Aucun modèle disponible';
+    let derniere = 'Aucun modèle disponible', minute = false;
     for (const modele of MODELES) {
       if (modelesMorts.has(modele)) continue;
-      let config = { responseMimeType: 'application/json', responseJsonSchema: SCHEMA };
+      let config = { responseMimeType: 'application/json', responseJsonSchema: SCHEMA, thinkingConfig: { thinkingLevel: 'low' } };
       for (let essai = 0; essai < 3; essai++) {
         const r = await requete({
           method: 'POST',
@@ -165,12 +182,12 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
         if (r.status === 404) { modelesMorts.add(modele); break; }
         if (r.status === 429) {
           if (/per.?day/i.test(r.responseText)) { modelesMorts.add(modele); derniere = 'Quota gratuit du jour épuisé'; break; }
-          etat('Limite par minute, je patiente…'); await pause(20000 * (essai + 1)); continue;
+          minute = true; derniere = 'Limite Gemini par minute atteinte'; break;
         }
         await pause(3000 * (essai + 1)); // 500, 503…
       }
     }
-    throw new Error(derniere);
+    const e = new Error(derniere); e.attendre = minute; throw e;
   }
 
   // ---------- Écriture dans l'image ----------
@@ -384,7 +401,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
       if (i < 0) { etat(faites ? 'Chapitre traduit' : 'Aucune image trouvée', faites ? 3000 : 6000); break; }
       if (pages[i].img.getBoundingClientRect().top > limite) { etat(''); await pause(500); continue; }
 
-      etat(`Traduction… ${faites}/${pages.length}`);
+      etat(faites ? `Traduction… ${faites}/${pages.length}` : 'Traduction… (jusqu’à 1 min au début)');
       const lot = [];
       try {
         let h = 0;
@@ -395,7 +412,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
             p.fini = true; throw e;
           }
           const hp = p.bmp.height * Math.min(LARGEUR_MAX, p.bmp.width) / p.bmp.width;
-          if (lot.length && h + hp > HAUTEUR_LOT) break;
+          if (lot.length && h + hp > (faites ? HAUTEUR_LOT : HAUTEUR_PREMIER)) break;
           lot.push(p); h += hp;
         }
         const appel = await traiter(lot);
@@ -405,6 +422,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
         console.warn('[Traducteur FR]', e);
         if (e.passer) { lot.forEach(p => { p.fini = true; }); etat(e.message + ', je continue', 3000); continue; }
         if (e.cle) { GM_setValue('cle', ''); arreter(e.message + '. Touche FR pour la ressaisir.'); break; }
+        if (e.attendre && echecs < 4) { echecs++; etat('Limite Gemini, reprise dans 30 s…'); await pause(30000); continue; }
         if (++echecs >= 3 || /Quota/.test(e.message)) { arreter(e.message); break; }
         etat(e.message, 3000); await pause(3000);
       }
@@ -413,18 +431,28 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
   }
 
   // ---------- Bouton ----------
-  const hote = document.createElement('div');
-  const ombre = hote.attachShadow({ mode: 'closed' });
   ombre.innerHTML = `<style>
     :host{all:initial}
-    div{position:fixed;right:12px;bottom:84px;z-index:2147483647;display:flex;align-items:center;gap:8px;font:600 14px system-ui,sans-serif}
-    button{width:52px;height:52px;border-radius:50%;border:2px solid #fff;background:#444;color:#fff;font:700 16px system-ui,sans-serif;box-shadow:0 2px 8px #0008}
-    button.on{background:#1f6feb}
+    *{box-sizing:border-box}
+    #bas{position:fixed;right:12px;bottom:84px;z-index:2147483647;display:flex;align-items:center;gap:8px;font:600 14px system-ui,sans-serif}
+    button{font:700 16px system-ui,sans-serif;color:#fff;background:#444;border:2px solid #fff}
+    #fr{width:56px;height:56px;border-radius:50%;box-shadow:0 2px 8px #0008}
+    #fr.on,#ok{background:#1f6feb}
     span{background:#111d;color:#fff;padding:8px 12px;border-radius:8px;max-width:60vw}
     span:empty{display:none}
-  </style><div><span></span><button aria-label="Traduire en français">FR</button></div>`;
-  const bouton = ombre.querySelector('button'), bulle = ombre.querySelector('span');
-  document.body.appendChild(hote);
+    #cle{position:fixed;left:12px;right:12px;top:80px;z-index:2147483647;background:#fff;color:#111;padding:16px;border-radius:12px;box-shadow:0 4px 24px #000a;font:16px/1.4 system-ui,sans-serif}
+    #cle[hidden]{display:none}
+    input{width:100%;font:16px monospace;padding:12px;margin:12px 0;border:2px solid #888;border-radius:8px;background:#fff;color:#111}
+    #cle button{padding:12px 18px;border-radius:8px;border:0;margin-right:8px}
+    small{display:block;color:#666;margin-top:10px}
+  </style>
+  <div id="bas"><span></span><button id="fr">FR</button></div>
+  <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
+    <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
+    <button id="ok">Enregistrer</button><button id="non">Annuler</button>
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.1</small></div>`;
+  const $ = q => ombre.querySelector(q);
+  const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
   let minuterie;
   function etat(t, duree) {
@@ -433,30 +461,41 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     if (duree) minuterie = setTimeout(() => { bulle.textContent = ''; }, duree);
   }
   function peindre() { bouton.className = actif && vf ? 'on' : ''; bouton.textContent = actif && !vf ? 'VO' : 'FR'; }
-  function arreter(msg) { actif = false; GM_setValue('auto', false); peindre(); etat(msg, 9000); }
+  function arreter(msg) { actif = false; GM_setValue('auto', false); peindre(); etat(msg); }
 
-  function demanderCle() {
-    const c = (prompt('Colle ta clé Gemini (elle reste dans Violentmonkey, sur ton téléphone) :') || '').trim();
-    if (c) GM_setValue('cle', c);
-    return !!c;
+  function demanderCle() { panneau.hidden = false; champ.value = ''; champ.focus(); }
+  function enregistrerCle() {
+    const c = champ.value.replace(/\s+/g, '');
+    if (c.length < 20) { etat('Cette clé est trop courte, recopie-la en entier.', 6000); return; }
+    GM_setValue('cle', c); champ.value = ''; panneau.hidden = true;
+    demarrer();
   }
   function demarrer() {
-    if (!GM_getValue('cle', '') && !demanderCle()) return;
+    if (!GM_getValue('cle', '')) { demanderCle(); return; }
+    if (!estChapitre) { etat('Clé enregistrée. Ouvre un chapitre pour traduire.', 6000); return; }
     actif = true; vf = true; GM_setValue('auto', true);
     peindre(); pages.forEach(afficher); boucle();
   }
 
   // 1er appui : traduire. Appuis suivants : basculer français / original.
-  bouton.addEventListener('click', () => {
+  action = el => {
+    if (!el) return;
+    if (el.id === 'ok') { enregistrerCle(); return; }
+    if (el.id === 'non') { panneau.hidden = true; return; }
+    if (el !== bouton) { if (el === bulle) etat(''); return; }
     if (!actif) { demarrer(); return; }
     vf = !vf; peindre(); pages.forEach(afficher);
     etat(vf ? 'Français' : 'Original', 1500);
     if (vf) boucle();
-  });
+  };
 
   GM_registerMenuCommand('Changer la clé Gemini', demanderCle);
   GM_registerMenuCommand('Arrêter la traduction automatique', () => arreter('Traduction arrêtée'));
   GM_registerMenuCommand('Retraduire ce chapitre', () => { GM_setValue('m:' + location.pathname, {}); location.reload(); });
 
-  if (GM_getValue('auto', false) && GM_getValue('cle', '')) demarrer();
+  function installer() {
+    document.body.appendChild(hote);
+    if (estChapitre && GM_getValue('auto', false) && GM_getValue('cle', '')) demarrer();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installer); else installer();
 })();
