@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      1.3.0
+// @version      1.4.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -28,13 +28,13 @@
   // Les plus rapides d'abord ; la valeur est le niveau de réflexion le plus bas accepté.
   const REFLEXION = { 'gemini-3.5-flash-lite': 'minimal', 'gemini-3.6-flash': 'minimal', 'gemini-3.1-flash-lite': 'minimal', 'gemini-3.8-flash': 'low' };
   let MODELES = Object.keys(REFLEXION);
-  const DELAI_IA = 45000, DELAI_IMAGE = 25000;
+  const DELAI_IA = 30000, DELAI_IMAGE = 25000;
   const HAUTEUR_PREMIER = 1800; // premier lot plus petit : résultat visible plus vite
   const HAUTEUR_LOT = 5000;   // hauteur max d'images envoyées par requête
   const HAUTEUR_TUILE = 1300; // hauteur max d'un morceau vu par l'IA
   const LARGEUR_MAX = 1000;
-  const PAUSE_MS = 4000;      // pause entre deux requêtes (limite par minute)
-  const AVANCE_ECRANS = 4;    // écrans traduits en avance pendant la lecture
+  const EN_PARALLELE = 3;     // groupes traduits en même temps
+  const AVANCE_ECRANS = 12;   // écrans traduits en avance pendant la lecture
   const CHAPITRES_EN_MEMOIRE = 40;
 
   const estChapitre = /^\/manga\/[^/]+\/[^/]+/.test(location.pathname) && !/^\/manga\/page\//.test(location.pathname);
@@ -137,7 +137,7 @@
   };
 
   let contexte = [];
-  const modelesMorts = new Set();
+  const modelesMorts = new Set(), repos = new Map();
 
   function consigne(n) {
     const titre = (document.querySelector('h1') || {}).textContent || document.title;
@@ -168,6 +168,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     let derniere = 'Aucun modèle disponible', minute = false;
     for (const modele of [...MODELES]) {
       if (modelesMorts.has(modele)) continue;
+      if ((repos.get(modele) || 0) > Date.now()) { minute = true; derniere = 'Limite Gemini par minute atteinte'; continue; }
       const nom = modele.replace('gemini-', '');
       const reflexion = { thinkingConfig: { thinkingLevel: REFLEXION[modele] } };
       // si Gemini refuse un réglage, on en retire un à la fois
@@ -177,8 +178,6 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
         reflexion, {},
       ];
       for (let essai = 0; essai < 3; essai++) {
-        const debut = Date.now();
-        const chrono = setInterval(() => etat(`${nom}… ${Math.round((Date.now() - debut) / 1000)} s`), 1000);
         let r;
         try {
           r = await requete({
@@ -192,7 +191,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
           derniere = `Gemini ${nom} : ${e.message.toLowerCase()}`;
           MODELES = MODELES.filter(m => m !== modele).concat(modele);
           break;
-        } finally { clearInterval(chrono); }
+        }
         let j = {};
         try { j = JSON.parse(r.responseText); } catch (e) { /* géré plus bas */ }
         const msg = (j.error && j.error.message) || '';
@@ -214,7 +213,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
         if (r.status === 404) { modelesMorts.add(modele); break; }
         if (r.status === 429) {
           if (/per.?day|limit: 0\b/i.test(r.responseText)) { modelesMorts.add(modele); derniere = 'Quota gratuit du jour épuisé'; break; }
-          minute = true; derniere = 'Limite Gemini par minute atteinte'; break;
+          repos.set(modele, Date.now() + 30000); minute = true; derniere = 'Limite Gemini par minute atteinte'; break;
         }
         await pause(3000 * (essai + 1)); // 500, 503…
       }
@@ -428,12 +427,20 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     relire();
 
     // place libre : depuis le centre du texte, on avance jusqu'au premier trait rencontré
-    const cx = Math.round((ex0 + ex1) / 2), cy = Math.round((ey0 + ey1) / 2);
+    let cx = Math.round((ex0 + ex1) / 2), cy = Math.round((ey0 + ey1) / 2);
     const mur = (x, y) => { const i = y * w + x; return x < 4 || y < 4 || x > w - 5 || y > h - 5 || Math.abs(lum[i + 3] - lum[i - 3]) > 30 || Math.abs(lum[i + 3 * w] - lum[i - 3 * w]) > 30; };
     const occupe = (x, y) => autres.some(o => x + X0 > o.x0 - 8 && x + X0 < o.x1 + 8 && y + Y0 > o.y0 - 8 && y + Y0 < o.y1 + 8);
-    const demi = new Float32Array(h); let traitsDessin = 0;
+    let traitsDessin = 0;
     for (let y = ey0; y <= ey1; y += 2) for (let x = ex0; x <= ex1; x += 2) if (mur(x, y)) traitsDessin++;
     const surDessin = !sens && (tot === 0 || traitsDessin * 4 > (ex1 - ex0 + 1) * (ey1 - ey0 + 1) * 0.01);
+    if (!surDessin) { // vraie bulle fermée : on se recentre dedans
+      const bute = (dx, dy) => { let x = cx, y = cy, n = 0; while (!mur(x, y) && !occupe(x, y)) { x += dx; y += dy; n++; } return x < 5 || y < 5 || x > w - 6 || y > h - 6 || occupe(x, y) ? -1 : n; };
+      const g = bute(-1, 0), d = bute(1, 0);
+      if (g > 0 && d > 0 && Math.abs(d - g) / 2 < Math.max(30, hl * 2)) cx += Math.round((d - g) / 2);
+      const a = bute(0, -1), c = bute(0, 1);
+      if (a > 0 && c > 0 && Math.abs(c - a) / 2 < hl * 1.5) cy += Math.round((c - a) / 2);
+    }
+    const demi = new Float32Array(h);
     const mini = (ex1 - ex0) / 2;
     const remplir = sens => {
       for (let y = cy + (sens > 0 ? 0 : -1); y >= 0 && y < h; y += sens) {
@@ -450,7 +457,18 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     remplir(1); remplir(-1);
     let fond = 0, fnb = 0;
     for (let y = ey0; y <= ey1; y += 3) for (let x = ex0; x <= ex1; x += 3) { fond += lum[y * w + x]; fnb++; }
-    return { b, X0, Y0, w, h, cx, cy, demi, hl, clair, surDessin, fond: fond / fnb, larg: ex1 - ex0 };
+    return { b, sens, X0, Y0, w, h, cx, cy, demi, hl, clair, surDessin, fond: fond / fnb, larg: ex1 - ex0 };
+  }
+
+  // Équilibre les lignes : on resserre tant que le nombre de lignes ne change pas (évite un mot seul à la fin).
+  function equilibrer(ctx, mots, z, t, ls) {
+    if (ls.length < 2) return ls;
+    let bas = Math.max(...mots.map(m => ctx.measureText(m).width)) / 2, haut = Math.max(...ls.map(l => ctx.measureText(l).width)) / 2 + 1, mieux = ls;
+    for (let k = 0; k < 9; k++) {
+      const c = (bas + haut) / 2, e = composer(ctx, mots, { ...z, demi: z.demi.map(v => Math.min(v, c)) }, t);
+      if (e && e.length <= ls.length) { mieux = e; haut = c; } else bas = c;
+    }
+    return mieux;
   }
 
   // Répartit les mots en n lignes qui suivent la forme de la bulle.
@@ -479,6 +497,9 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     const ctx = cv.getContext('2d');
     const zones = bulles.map(b => effacer(L, b, bulles.filter(o => o !== b)));
     ctx.putImageData(L.img, 0, 0);
+    // des bulles au texte de taille proche reçoivent exactement la même taille
+    const tailles = zones.filter(z => z.hl > 4).map(z => z.hl).sort((a, b) => a - b), med = tailles[tailles.length >> 1] || 0;
+    zones.forEach(z => { if (med && Math.abs(z.hl / med - 1) < 0.35) z.hl = med; });
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
     for (const z of zones) {
       // espace insécable avant ! ? : pour ne jamais les isoler sur une ligne
@@ -486,15 +507,17 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
       const base = Math.max(cv.width / 26, Math.min(cv.width / 9, z.hl * 1.45));
       let choix = null, t = Math.round(base * 1.1);
       for (; t >= 11 && !choix; t--) { ctx.font = POLICE(t); const ls = composer(ctx, mots, z, t); if (ls) choix = { t, ls }; }
-      if (!choix || choix.t < cv.width / (z.surDessin ? 34 : 50)) {
+      if (!choix || choix.t < cv.width / (z.surDessin || !z.sens ? 34 : 50)) {
         // pas assez de place : on élargit autour du texte d'origine
         t = Math.round(z.surDessin ? cv.width / 28 : cv.width / 32); ctx.font = POLICE(t);
         const large = Math.max(z.larg / 2, t * 4.5, ...mots.map(m => ctx.measureText(m).width / 2 + 2));
         for (let f = 1; f < 2.4; f += 0.1) {
-          const ls = composer(ctx, mots, { ...z, demi: z.demi.map(v => Math.max(v, Math.min(large * f, z.cx - 3, z.w - z.cx - 3))) }, t);
-          if (ls && (f > 2.2 || ls.length * t * 1.12 < Math.max(z.b.y1 - z.b.y0, t * 3.5) * 1.35)) { if (!choix || choix.t < t) choix = { t, ls, deborde: true }; break; }
+          const zl = { ...z, demi: z.demi.map(v => Math.max(v, Math.min(large * f, z.cx - 3, z.w - z.cx - 3))) };
+          const ls = composer(ctx, mots, zl, t);
+          if (ls && (f > 2.2 || ls.length * t * 1.12 < Math.max(z.b.y1 - z.b.y0, t * 3.5) * 1.35)) { if (!choix || choix.t < t) choix = { t, ls, z: zl, deborde: true }; break; }
         }
       }
+      if (choix) { ctx.font = POLICE(choix.t); choix.ls = equilibrer(ctx, mots, choix.z || z, choix.t, choix.ls); }
       if (!choix) { ctx.font = POLICE(11); choix = { t: 11, ls: [mots.join(' ')] }; }
       ctx.font = POLICE(choix.t);
       const contour = z.surDessin || choix.deborde || (z.clair ? z.fond > 110 : z.fond < 150);
@@ -533,15 +556,15 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     const L = lecteur(bande);
 
     const cle = lot.map(p => p.url.split('/').pop()).join('|');
-    let bulles = memoire()[cle], appel = false;
+    let bulles = memoire()[cle];
     if (!bulles) {
-      appel = true;
-      const tuiles = couper(L);
+      const vide = ([a, b]) => { const c = L.px(W >> 1, a); for (let k = a; k < b; k += 5) if (L.part(0, k, W - 1, k, c, 30) < 0.995) return false; return true; };
+      const tuiles = couper(L).filter(t => !vide(t)); // inutile d'envoyer du blanc
       const images = tuiles.map(([a, b]) => {
         const t = toile(W, b - a); t.getContext('2d').drawImage(bande, 0, a, W, b - a, 0, 0, W, b - a);
         return versB64(t);
       });
-      const rep = await demanderIA(images);
+      const rep = images.length ? await demanderIA(images) : [];
       bulles = [];
       for (const r of rep) {
         const t = tuiles[r.morceau];
@@ -572,8 +595,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
         p.fr = URL.createObjectURL(await versBlob(c));
       }
     }
-    for (const p of lot) { p.bmp.close(); p.bmp = null; p.fini = true; afficher(p); }
-    return appel;
+    for (const p of lot) { p.bmp.close(); p.bmp = p.charge = null; p.fini = true; afficher(p); }
   }
 
   // ---------- Boucle de lecture ----------
@@ -593,46 +615,66 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     });
   }
 
+  const precharger = p => {
+    if (!p.charge) { p.charge = chargerImage(p.url); p.charge.catch(() => {}); }
+    return p.charge;
+  };
+
+  // Réunit les images suivantes en un groupe, sans couper de bulle entre deux groupes.
+  async function preparerLot(i) {
+    const max = pages.some(p => p.pris) ? HAUTEUR_LOT : HAUTEUR_PREMIER, lot = [];
+    let h = 0;
+    for (let k = i; k < pages.length && !pages[k].pris; k++) {
+      const p = pages[k];
+      try { p.bmp = await precharger(p); } catch (e) {
+        p.charge = null;
+        if (lot.length) break;
+        p.rates = (p.rates || 0) + 1;
+        if (p.rates > 2) p.pris = p.fini = true; // image cassée : on la laisse telle quelle
+        throw e;
+      }
+      const hp = p.bmp.height * Math.min(LARGEUR_MAX, p.bmp.width) / p.bmp.width;
+      if (lot.length && h + hp > max && (h + hp > max * 2.5 || basVide(lot[lot.length - 1].bmp))) break;
+      lot.push(p); h += hp;
+    }
+    return lot;
+  }
+
   async function boucle() {
     if (enCours) return;
     enCours = true;
-    let echecs = 0;
+    let echecs = 0, vols = 0, simultanes = EN_PARALLELE, reprise = 0, note = '', noteFin = 0;
+    const debut = Date.now();
+    const noter = t => { note = t; noteFin = Date.now() + 4000; };
+    const lancer = lot => {
+      vols++;
+      lot.forEach(p => { p.pris = true; });
+      traiter(lot).then(() => { echecs = 0; if (simultanes < EN_PARALLELE && Date.now() > reprise + 60000) simultanes++; }, e => {
+        console.warn('[Traducteur FR]', e);
+        if (e.passer) { lot.forEach(p => { p.fini = true; }); noter(e.message + ', je continue'); return; }
+        lot.forEach(p => { p.pris = false; });
+        if (e.cle) { GM_setValue('cle', ''); arreter(e.message + '. Touche FR pour la ressaisir.'); return; }
+        echecs++;
+        if (e.fatal || /Quota/.test(e.message) || echecs > 8) { arreter(e.message); return; }
+        if (e.attendre) { simultanes = 1; reprise = Date.now() + 20000; noter('Limite Gemini, reprise dans 20 s'); } else { reprise = Date.now() + 2000; noter(e.message); }
+      }).finally(() => { vols--; });
+    };
+
     while (actif) {
       recenser();
-      const limite = innerHeight * (1 + AVANCE_ECRANS);
-      const i = pages.findIndex(p => !p.fini && p.img.getBoundingClientRect().bottom > -innerHeight);
+      const limite = innerHeight * (1 + AVANCE_ECRANS), pos = pages.map(p => p.img.getBoundingClientRect());
       const faites = pages.filter(p => p.fini).length;
-      // reste des images plus haut (chapitre ouvert au milieu) : on attend que la lecture y revienne
-      if (i < 0 && faites < pages.length) { etat(''); await pause(800); continue; }
-      if (i < 0) { etat(faites ? 'Chapitre traduit' : 'Aucune image trouvée', faites ? 3000 : 6000); break; }
-      if (pages[i].img.getBoundingClientRect().top > limite) { etat(''); await pause(500); continue; }
+      const i = pages.findIndex((p, k) => !p.pris && pos[k].bottom > -innerHeight);
+      if (pages.length && faites === pages.length) { etat('Chapitre traduit', 3000); break; }
+      if (!pages.length && Date.now() - debut > 8000) { etat('Aucune image trouvée', 6000); break; }
 
-      etat(faites ? `Traduction… ${faites}/${pages.length}` : 'Traduction… (jusqu’à 1 min au début)');
-      const lot = [];
-      try {
-        let h = 0;
-        for (let k = i; k < pages.length && !pages[k].fini; k++) {
-          const p = pages[k];
-          try { p.bmp = p.bmp || await chargerImage(p.url); } catch (e) {
-            if (lot.length) break;
-            p.fini = true; throw e;
-          }
-          const hp = p.bmp.height * Math.min(LARGEUR_MAX, p.bmp.width) / p.bmp.width;
-          const max = faites ? HAUTEUR_LOT : HAUTEUR_PREMIER;
-          // on ne s'arrête qu'entre deux images dont le bord est vide, sinon une bulle serait coupée
-          if (lot.length && h + hp > max && (h + hp > max * 2.5 || basVide(lot[lot.length - 1].bmp))) break;
-          lot.push(p); h += hp;
-        }
-        const appel = await traiter(lot);
-        echecs = 0;
-        if (appel) await pause(PAUSE_MS);
-      } catch (e) {
-        console.warn('[Traducteur FR]', e);
-        if (e.passer) { lot.forEach(p => { p.fini = true; }); etat(e.message + ', je continue', 3000); continue; }
-        if (e.cle) { GM_setValue('cle', ''); arreter(e.message + '. Touche FR pour la ressaisir.'); break; }
-        if (e.attendre && echecs < 4) { echecs++; etat('Limite Gemini, reprise dans 30 s…'); await pause(30000); continue; }
-        if (++echecs >= 3 || e.fatal || /Quota/.test(e.message)) { arreter(e.message); break; }
-        etat(e.message, 3000); await pause(3000);
+      const visible = pages.some((p, k) => !p.fini && pos[k].bottom > 0 && pos[k].top < innerHeight * 2);
+      etat(Date.now() < noteFin ? note : vols && visible ? `Traduction… ${faites}/${pages.length}` : '');
+
+      if (i < 0 || pos[i].top > limite || vols >= simultanes || Date.now() < reprise) { await pause(200); continue; }
+      for (let k = i, n = 0; k < pages.length && n < 6; k++, n++) if (!pages[k].pris) precharger(pages[k]);
+      try { lancer(await preparerLot(i)); } catch (e) {
+        noter(e.message); await pause(1500);
       }
     }
     enCours = false;
@@ -658,7 +700,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
   <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.3</small></div>`;
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.4</small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
