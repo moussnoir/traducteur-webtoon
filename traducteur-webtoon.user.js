@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      1.2.0
+// @version      1.3.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -11,6 +11,7 @@
 // @grant        GM_registerMenuCommand
 // @connect      mangadna.com
 // @connect      generativelanguage.googleapis.com
+// @connect      cdn.jsdelivr.net
 // @downloadURL  https://raw.githubusercontent.com/moussnoir/traducteur-webtoon/main/traducteur-webtoon.user.js
 // @updateURL    https://raw.githubusercontent.com/moussnoir/traducteur-webtoon/main/traducteur-webtoon.user.js
 // @run-at       document-start
@@ -80,7 +81,7 @@
   // ---------- Lecture des pixels ----------
   function lecteur(cv) {
     const { width: W, height: H } = cv;
-    const d = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+    const img = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H), d = img.data;
     const px = (x, y) => { const i = (y * W + x) * 4; return [d[i], d[i + 1], d[i + 2]]; };
     const proche = (x, y, c, tol) => {
       const i = (y * W + x) * 4;
@@ -93,7 +94,7 @@
       else for (let y = y0; y <= y1; y += 2) { n++; if (proche(x0, y, c, tol)) bon++; }
       return n ? bon / n : 0;
     };
-    return { W, H, px, proche, part };
+    return { W, H, d, img, px, proche, part };
   }
 
   // Coupe la bande sur des lignes unies, pour ne jamais trancher une bulle.
@@ -221,115 +222,288 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     const e = new Error(derniere); e.attendre = minute; throw e;
   }
 
-  // ---------- Écriture dans l'image ----------
-  // Couleur de fond = couleur dominante juste autour du texte.
-  function fondAutour(L, b) {
-    const seaux = new Map(); let n = 0;
-    const voir = (x, y) => {
-      if (x < 0 || y < 0 || x >= L.W || y >= L.H) return;
-      const c = L.px(x, y), k = c.map(v => v >> 4).join();
-      const s = seaux.get(k) || { n: 0, c: [0, 0, 0] };
-      s.n++; c.forEach((v, i) => { s.c[i] += v; }); seaux.set(k, s); n++;
-    };
-    for (const m of [3, 6]) {
-      for (let x = b.x0 - m; x <= b.x1 + m; x += 2) { voir(x, b.y0 - m); voir(x, b.y1 + m); }
-      for (let y = b.y0 - m; y <= b.y1 + m; y += 2) { voir(b.x0 - m, y); voir(b.x1 + m, y); }
-    }
-    let top = { n: 0, c: [255, 255, 255] };
-    seaux.forEach(s => { if (s.n > top.n) top = s; });
-    const c = top.n ? top.c.map(v => Math.round(v / top.n)) : top.c;
-    return { c, uni: n > 0 && top.n / n > 0.6 };
+  // ---------- Effacement et réécriture ----------
+  // Comic Neue Bold, © The Comic Neue Project Authors, licence SIL Open Font 1.1
+  const URL_POLICE = 'https://cdn.jsdelivr.net/npm/@fontsource/comic-neue@6.0.0/files/comic-neue-latin-700-normal.woff2';
+  const POLICE = t => `700 ${t}px "Traducteur Comic", "Comic Neue", "Comic Sans MS", sans-serif`;
+  let policePrete = null;
+  function chargerPolice() {
+    policePrete = policePrete || (async () => {
+      try {
+        const r = await requete({ method: 'GET', url: URL_POLICE, responseType: 'arraybuffer', timeout: 8000 });
+        if (r.status !== 200) throw new Error('police ' + r.status);
+        document.fonts.add(await new FontFace('Traducteur Comic', r.response, { weight: '700' }).load());
+      } catch (e) { console.warn('[Traducteur FR] police', e); }
+    })();
+    return policePrete;
   }
 
-  // Pousse les quatre côtés de la zone tant que test(côté) l'autorise.
-  function pousser(L, b, max, test) {
-    const r = { ...b }, dep = { ...b };
-    let bouge = true;
-    while (bouge) {
-      bouge = false;
-      if (r.y0 > 1 && dep.y0 - r.y0 < max.y && test(r.x0, r.y0 - 1, r.x1, r.y0 - 1, r)) { r.y0--; bouge = true; }
-      if (r.y1 < L.H - 2 && r.y1 - dep.y1 < max.y && test(r.x0, r.y1 + 1, r.x1, r.y1 + 1, r)) { r.y1++; bouge = true; }
-      if (r.x0 > 1 && dep.x0 - r.x0 < max.x && test(r.x0 - 1, r.y0, r.x0 - 1, r.y1, r)) { r.x0--; bouge = true; }
-      if (r.x1 < L.W - 2 && r.x1 - dep.x1 < max.x && test(r.x1 + 1, r.y0, r.x1 + 1, r.y1, r)) { r.x1++; bouge = true; }
+  // Maximum glissant (rayon r) horizontal puis vertical ; sur -v on obtient le minimum.
+  function dilater(src, w, h, r) {
+    const a = new Float32Array(src.length), b = new Float32Array(src.length);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let m = -1e9; const fin = Math.min(w - 1, x + r);
+      for (let k = Math.max(0, x - r); k <= fin; k++) { const v = src[y * w + k]; if (v > m) m = v; }
+      a[y * w + x] = m;
     }
-    return r;
+    for (let y = 0; y < h; y++) {
+      const d = Math.max(0, y - r), f = Math.min(h - 1, y + r);
+      for (let x = 0; x < w; x++) { let m = -1e9; for (let k = d; k <= f; k++) { const v = a[k * w + x]; if (v > m) m = v; } b[y * w + x] = m; }
+    }
+    return b;
+  }
+  const oppose = a => a.map(v => -v);
+
+  // Traits fins (lettres et leur contour) : plus sombres ou plus clairs que leur voisinage.
+  function traits(lum, w, h, r, sens) {
+    const ferme = oppose(dilater(oppose(dilater(lum, w, h, r)), w, h, r));
+    const ouvre = dilater(oppose(dilater(oppose(lum), w, h, r)), w, h, r);
+    const m = new Uint8Array(w * h);
+    for (let i = 0; i < m.length; i++) if ((sens <= 0 && ferme[i] - lum[i] > 34) || (sens >= 0 && lum[i] - ouvre[i] > 34)) m[i] = 1;
+    return m;
   }
 
-  const POLICE = t => `700 ${t}px "Comic Neue", "Comic Sans MS", "Noto Sans", Roboto, sans-serif`;
-
-  function lignes(ctx, texte, larg) {
-    const out = [];
-    for (const para of texte.split(/\n+/)) {
-      let l = '';
-      for (const mot of para.trim().split(/ +/)) {
-        const t = l ? l + ' ' + mot : mot;
-        if (l && ctx.measureText(t).width > larg) { out.push(l); l = mot; } else l = t;
+  function morceaux(m, w, h, lum) {
+    const lab = new Int32Array(w * h), out = [], pile = new Int32Array(w * h);
+    for (let s = 0; s < m.length; s++) {
+      if (!m[s] || lab[s]) continue;
+      const c = { id: out.length + 1, n: 0, s: 0, x0: w, y0: h, x1: 0, y1: 0 };
+      let p = 0; pile[p++] = s; lab[s] = c.id;
+      while (p) {
+        const i = pile[--p], x = i % w, y = (i / w) | 0;
+        c.n++; c.s += lum[i]; if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const X = x + dx, Y = y + dy, j = Y * w + X;
+          if (X >= 0 && Y >= 0 && X < w && Y < h && m[j] && !lab[j]) { lab[j] = c.id; pile[p++] = j; }
+        }
       }
-      if (l) out.push(l);
+      out.push(c);
     }
-    return out;
+    return { lab, out };
+  }
+
+  // Reconstruit les pixels masqués à partir de ce qui les entoure (du flou vers le net).
+  function reconstruire(rgb, masque, w, h) {
+    const fait = (src, ok, W, H) => {
+      if (W < 2 || H < 2) return src;
+      const w2 = (W + 1) >> 1, h2 = (H + 1) >> 1, s2 = new Float32Array(w2 * h2 * 3), k2 = new Uint8Array(w2 * h2);
+      let trou = false;
+      for (let y = 0; y < h2; y++) for (let x = 0; x < w2; x++) {
+        let n = 0, r = 0, g = 0, b = 0;
+        for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+          const X = 2 * x + dx, Y = 2 * y + dy; if (X >= W || Y >= H) continue;
+          const i = Y * W + X; if (ok[i]) { n++; r += src[i * 3]; g += src[i * 3 + 1]; b += src[i * 3 + 2]; }
+        }
+        const j = y * w2 + x;
+        if (n) { k2[j] = 1; s2[j * 3] = r / n; s2[j * 3 + 1] = g / n; s2[j * 3 + 2] = b / n; } else trou = true;
+      }
+      if (trou) fait(s2, k2, w2, h2);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        const i = y * W + x; if (ok[i]) continue;
+        const fx = Math.max(0, Math.min(w2 - 1, (x - 0.5) / 2)), fy = Math.max(0, Math.min(h2 - 1, (y - 0.5) / 2));
+        const x0 = fx | 0, y0 = fy | 0, x1 = Math.min(w2 - 1, x0 + 1), y1 = Math.min(h2 - 1, y0 + 1), a = fx - x0, c = fy - y0;
+        for (let k = 0; k < 3; k++) {
+          src[i * 3 + k] = (s2[(y0 * w2 + x0) * 3 + k] * (1 - a) + s2[(y0 * w2 + x1) * 3 + k] * a) * (1 - c) +
+            (s2[(y1 * w2 + x0) * 3 + k] * (1 - a) + s2[(y1 * w2 + x1) * 3 + k] * a) * c;
+        }
+      }
+      return src;
+    };
+    fait(rgb, masque.map(v => (v ? 0 : 1)), w, h);
+    const trous = [];
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) if (masque[y * w + x]) trous.push(y * w + x);
+    for (let t = 0; t < 40; t++) for (const i of trous) for (let k = 0; k < 3; k++) {
+      const j = i * 3 + k; rgb[j] = (rgb[j - 3] + rgb[j + 3] + rgb[j - w * 3] + rgb[j + w * 3]) / 4;
+    }
+    // Prolonge les traits du dessin à travers le trou quand les deux bords se ressemblent.
+    const acc = new Float32Array(trous.length * 4), rang = new Map(trous.map((i, n) => [i, n]));
+    const relier = (i0, i1, pas, n) => { // i0 et i1 : pixels sains de part et d'autre
+      if (n > 90) return;
+      let ecart = 0; for (let k = 0; k < 3; k++) ecart += Math.abs(rgb[i0 * 3 + k] - rgb[i1 * 3 + k]);
+      const p = Math.exp(-ecart / 40) * 30 / (n + 5);
+      for (let q = 1; q <= n; q++) {
+        const o = rang.get(i0 + q * pas); if (o === undefined) continue;
+        const f = q / (n + 1); acc[o * 4 + 3] += p;
+        for (let k = 0; k < 3; k++) acc[o * 4 + k] += p * (rgb[i0 * 3 + k] * (1 - f) + rgb[i1 * 3 + k] * f);
+      }
+    };
+    const pentes = [[1, 0], [0, 1], [1, 1], [-1, 1]];
+    for (const [dx, dy] of pentes) for (const i of trous) {
+      const x = i % w, y = (i / w) | 0;
+      if (masque[(y - dy) * w + x - dx]) continue; // seulement le début de chaque segment
+      let n = 0, X = x, Y = y;
+      while (X >= 0 && Y >= 0 && X < w && Y < h && masque[Y * w + X] && n < 91) { X += dx; Y += dy; n++; }
+      if (X < 0 || Y < 0 || X >= w || Y >= h || n > 90) continue;
+      relier((y - dy) * w + x - dx, Y * w + X, dy * w + dx, n);
+    }
+    trous.forEach((i, o) => { const p = acc[o * 4 + 3]; for (let k = 0; k < 3; k++) rgb[i * 3 + k] = (rgb[i * 3 + k] * 0.4 + acc[o * 4 + k]) / (0.4 + p); });
+    for (let t = 0; t < 2; t++) for (const i of trous) for (let k = 0; k < 3; k++) {
+      const j = i * 3 + k; rgb[j] = rgb[j] * 0.5 + (rgb[j - 3] + rgb[j + 3] + rgb[j - w * 3] + rgb[j + w * 3]) / 8;
+    }
+  }
+
+  // Trouve les lettres d'une bulle, les efface et renvoie la place disponible pour le français.
+  function effacer(L, b, autres) {
+    const bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    const mx = Math.round(Math.max(60, bw * 0.6)), my = Math.round(Math.max(60, bh * 0.8));
+    const X0 = Math.max(0, b.x0 - mx), Y0 = Math.max(0, b.y0 - my), X1 = Math.min(L.W, b.x1 + mx), Y1 = Math.min(L.H, b.y1 + my);
+    const w = X1 - X0, h = Y1 - Y0, rgb = new Float32Array(w * h * 3), lum = new Float32Array(w * h);
+    const relire = () => {
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const s = ((y + Y0) * L.W + x + X0) * 4, i = y * w + x;
+        rgb[i * 3] = L.d[s]; rgb[i * 3 + 1] = L.d[s + 1]; rgb[i * 3 + 2] = L.d[s + 2];
+        lum[i] = L.d[s] * 0.3 + L.d[s + 1] * 0.59 + L.d[s + 2] * 0.11;
+      }
+    };
+    relire();
+    const boite = { x0: b.x0 - X0, y0: b.y0 - Y0, x1: b.x1 - X0, y1: b.y1 - Y0 };
+    const dans = (c, m, z) => { const cx = (c.x0 + c.x1) / 2, cy = (c.y0 + c.y1) / 2; return cx > z.x0 - m && cx < z.x1 + m && cy > z.y0 - m && cy < z.y1 + m; };
+
+    // fond uni dans le cadre ? alors on sait si les lettres sont plus claires (1) ou plus foncées (-1) ; 0 = dessin
+    let sens = 0;
+    {
+      const hist = new Float32Array(32); let n = 0;
+      for (let y = boite.y0; y < boite.y1; y++) for (let x = boite.x0; x < boite.x1; x++) { hist[lum[y * w + x] >> 3]++; n++; }
+      let k = 0, best = 0;
+      for (let i = 0; i < 32; i++) { const v = hist[i] + (hist[i - 1] || 0) + (hist[i + 1] || 0) + (hist[i - 2] || 0) + (hist[i + 2] || 0); if (v > best) { best = v; k = i; } }
+      if (best > n * 0.5) {
+        let plus = 0, moins = 0;
+        for (let i = 0; i < 32; i++) { if (i > k + 5) plus += hist[i]; if (i < k - 5) moins += hist[i]; }
+        if (plus > moins * 3) sens = 1; else if (moins > plus * 3) sens = -1;
+      }
+    }
+    let seg, pris, hl;
+    for (const r of [9, 20]) { // 2e passe pour les très grosses lettres
+      seg = morceaux(traits(lum, w, h, r, sens), w, h, lum);
+      const lettre = c => c.y1 - c.y0 < bh * 1.3 + 8 && c.x1 - c.x0 < Math.max(bw * 1.1, 60) && c.x0 > 0 && c.y0 > 0 && c.x1 < w - 1 && c.y1 < h - 1;
+      pris = seg.out.filter(c => lettre(c) && dans(c, 4, boite));
+      const hs = pris.filter(c => c.n > 12).map(c => c.y1 - c.y0 + 1).sort((p, q) => p - q);
+      hl = hs.length ? hs[Math.floor(hs.length * 0.75)] : 0;
+      if (hl) {
+        // le cadre de l'IA est approximatif : on suit les lettres voisines de même taille
+        const gris = pris.reduce((t, c) => t + c.s, 0) / pris.reduce((t, c) => t + c.n, 0);
+        const reste = new Set(seg.out.filter(c => lettre(c) && Math.abs(c.s / c.n - gris) < 45 && !pris.includes(c) && c.y1 - c.y0 < hl * 1.7 && dans(c, Math.max(45, hl * 3), boite) &&
+          !autres.some(o => dans(c, 2, { x0: o.x0 - X0, y0: o.y0 - Y0, x1: o.x1 - X0, y1: o.y1 - Y0 }))));
+        let ajout = true;
+        while (ajout) {
+          ajout = false;
+          for (const c of reste) if (pris.some(p => c.x0 - p.x1 < hl * 1.1 && p.x0 - c.x1 < hl * 1.1 && c.y0 - p.y1 < hl * 1.1 && p.y0 - c.y1 < hl * 1.1)) { pris.push(c); reste.delete(c); ajout = true; }
+        }
+      }
+      if (pris.reduce((t, c) => t + c.n, 0) > bw * bh * 0.05) break;
+    }
+
+    const ids = new Set(pris.map(c => c.id)), m = new Float32Array(w * h);
+    // lettres collées à un trait du dessin : on n'efface que la partie dans le cadre
+    const dedans = new Map();
+    const mg = sens ? 3 : Math.max(6, Math.min(14, bh * 0.3)); // sur un dessin, marge plus large
+    const bx0 = Math.round(Math.max(0, boite.x0 - mg)), bx1 = Math.round(Math.min(w - 1, boite.x1 + mg)), by0 = Math.round(Math.max(0, boite.y0 - mg)), by1 = Math.round(Math.min(h - 1, boite.y1 + mg));
+    for (let y = by0; y <= by1; y++) for (let x = bx0; x <= bx1; x++) { const id = seg.lab[y * w + x]; if (id && !ids.has(id)) dedans.set(id, (dedans.get(id) || 0) + 1); }
+    const partiel = new Set([...dedans].filter(([id, n]) => n > seg.out[id - 1].n * 0.25).map(e => e[0]));
+    let ex0 = w, ey0 = h, ex1 = 0, ey1 = 0, tot = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, id = seg.lab[i]; if (!id) continue;
+      if (!ids.has(id) && !(partiel.has(id) && x >= bx0 && x <= bx1 && y >= by0 && y <= by1)) continue;
+      m[i] = 1; tot++; if (x < ex0) ex0 = x; if (x > ex1) ex1 = x; if (y < ey0) ey0 = y; if (y > ey1) ey1 = y;
+    }
+    if (!tot) { // rien trouvé : on efface tout le cadre
+      ex0 = bx0; ex1 = bx1; ey0 = by0; ey1 = by1; hl = hl || Math.min(24, bh * 0.6);
+      for (let y = by0; y <= by1; y++) m.fill(1, y * w + bx0, y * w + bx1 + 1);
+    }
+
+    // texte clair ou foncé ? le coeur des lettres comparé à leur bord
+    const gros = dilater(m, w, h, 1); let co = 0, cn = 0, bo = 0, bn = 0;
+    for (let i = 0; i < m.length; i++) { if (gros[i] && !m[i]) { bo += lum[i]; bn++; } }
+    const coeur = oppose(dilater(oppose(m), w, h, 1));
+    for (let i = 0; i < m.length; i++) if (coeur[i]) { co += lum[i]; cn++; }
+    const bord = bn ? bo / bn : 255;
+    const clair = sens ? sens > 0 : cn > 20 ? co / cn > bord : bord < 128;
+
+    const masque = Uint8Array.from(dilater(m, w, h, sens ? 4 : 3));
+    reconstruire(rgb, masque, w, h);
+    for (let i = 0; i < masque.length; i++) if (masque[i]) {
+      const s = (((i / w) | 0) + Y0) * L.W * 4 + (i % w + X0) * 4;
+      L.d[s] = rgb[i * 3]; L.d[s + 1] = rgb[i * 3 + 1]; L.d[s + 2] = rgb[i * 3 + 2];
+    }
+    relire();
+
+    // place libre : depuis le centre du texte, on avance jusqu'au premier trait rencontré
+    const cx = Math.round((ex0 + ex1) / 2), cy = Math.round((ey0 + ey1) / 2);
+    const mur = (x, y) => { const i = y * w + x; return x < 4 || y < 4 || x > w - 5 || y > h - 5 || Math.abs(lum[i + 3] - lum[i - 3]) > 30 || Math.abs(lum[i + 3 * w] - lum[i - 3 * w]) > 30; };
+    const occupe = (x, y) => autres.some(o => x + X0 > o.x0 - 8 && x + X0 < o.x1 + 8 && y + Y0 > o.y0 - 8 && y + Y0 < o.y1 + 8);
+    const demi = new Float32Array(h); let traitsDessin = 0;
+    for (let y = ey0; y <= ey1; y += 2) for (let x = ex0; x <= ex1; x += 2) if (mur(x, y)) traitsDessin++;
+    const surDessin = !sens && (tot === 0 || traitsDessin * 4 > (ex1 - ex0 + 1) * (ey1 - ey0 + 1) * 0.01);
+    const mini = (ex1 - ex0) / 2;
+    const remplir = sens => {
+      for (let y = cy + (sens > 0 ? 0 : -1); y >= 0 && y < h; y += sens) {
+        const texte = y >= ey0 && y <= ey1;
+        if (!texte && (mur(cx, y) || occupe(cx, y))) break;
+        let g = cx, d = cx;
+        while (g > 0 && !mur(g, y) && !occupe(g, y)) g--;
+        while (d < w - 1 && !mur(d, y) && !occupe(d, y)) d++;
+        let v = Math.min(cx - g, d - cx) - 16;
+        if (texte && surDessin) v = Math.max(v, mini);
+        demi[y] = Math.max(texte ? Math.min(mini, 40) : 0, v);
+      }
+    };
+    remplir(1); remplir(-1);
+    let fond = 0, fnb = 0;
+    for (let y = ey0; y <= ey1; y += 3) for (let x = ex0; x <= ex1; x += 3) { fond += lum[y * w + x]; fnb++; }
+    return { b, X0, Y0, w, h, cx, cy, demi, hl, clair, surDessin, fond: fond / fnb, larg: ex1 - ex0 };
+  }
+
+  // Répartit les mots en n lignes qui suivent la forme de la bulle.
+  function composer(ctx, mots, z, t) {
+    const inter = t * 1.12;
+    for (let n = 1; n <= mots.length && n <= 14; n++) {
+      const haut = z.cy - n * inter / 2, out = []; let k = 0, bon = true;
+      for (let l = 0; l < n && bon; l++) {
+        const a = Math.round(haut + l * inter), b = Math.round(haut + (l + 1) * inter);
+        if (a < 0 || b >= z.h) { bon = false; break; }
+        let demi = 1e9; for (let y = a; y <= b; y++) demi = Math.min(demi, z.demi[y]);
+        let ligne = '';
+        while (k < mots.length) {
+          const e = ligne ? ligne + ' ' + mots[k] : mots[k];
+          if (ctx.measureText(e).width > demi * 2) break;
+          ligne = e; k++;
+        }
+        if (!ligne) bon = k >= mots.length; else out.push(ligne);
+      }
+      if (bon && k >= mots.length) return out;
+    }
+    return null;
   }
 
   function ecrire(cv, L, bulles) {
     const ctx = cv.getContext('2d');
-    const zones = bulles.map(b => {
-      const f = fondAutour(L, b);
-      let efface, place;
-      if (f.uni) {
-        // 1. si le cadre de l'IA coupe des lettres, on l'agrandit jusqu'au blanc
-        const marge = { x: Math.min(40, (b.x1 - b.x0) * 0.25), y: Math.min(40, (b.y1 - b.y0) * 0.35) };
-        efface = pousser(L, b, marge, (x0, y0, x1, y1) => L.part(x0, y0, x1, y1, f.c, 60) < 0.995);
-      }
-      else {
-        // texte posé sur le dessin : cartouche opaque, agrandi jusqu'à une taille lisible
-        const mini = Math.round(cv.width / 36);
-        efface = { x0: b.x0 - 10, y0: b.y0 - 10, x1: b.x1 + 10, y1: b.y1 + 10 };
-        ctx.font = POLICE(mini);
-        for (let k = 0; k < 12; k++) {
-          const l = efface.x1 - efface.x0 - 12, ls = lignes(ctx, b.texte, l);
-          if (ls.length * mini * 1.18 <= efface.y1 - efface.y0 - 8 && ls.every(t => ctx.measureText(t).width <= l)) break;
-          efface = { x0: efface.x0 - 6, y0: efface.y0 - 4, x1: efface.x1 + 6, y1: efface.y1 + 4 };
+    const zones = bulles.map(b => effacer(L, b, bulles.filter(o => o !== b)));
+    ctx.putImageData(L.img, 0, 0);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.lineJoin = 'round';
+    for (const z of zones) {
+      // espace insécable avant ! ? : pour ne jamais les isoler sur une ligne
+      const mots = z.b.texte.toLocaleUpperCase('fr').replace(/\s+([!?:;»])/g, '\u00a0$1').replace(/«\s+/g, '«\u00a0').split(/[ \n\t]+/).filter(Boolean);
+      const base = Math.max(cv.width / 26, Math.min(cv.width / 9, z.hl * 1.45));
+      let choix = null, t = Math.round(base * 1.1);
+      for (; t >= 11 && !choix; t--) { ctx.font = POLICE(t); const ls = composer(ctx, mots, z, t); if (ls) choix = { t, ls }; }
+      if (!choix || choix.t < cv.width / (z.surDessin ? 34 : 50)) {
+        // pas assez de place : on élargit autour du texte d'origine
+        t = Math.round(z.surDessin ? cv.width / 28 : cv.width / 32); ctx.font = POLICE(t);
+        const large = Math.max(z.larg / 2, t * 4.5, ...mots.map(m => ctx.measureText(m).width / 2 + 2));
+        for (let f = 1; f < 2.4; f += 0.1) {
+          const ls = composer(ctx, mots, { ...z, demi: z.demi.map(v => Math.max(v, Math.min(large * f, z.cx - 3, z.w - z.cx - 3))) }, t);
+          if (ls && (f > 2.2 || ls.length * t * 1.12 < Math.max(z.b.y1 - z.b.y0, t * 3.5) * 1.35)) { if (!choix || choix.t < t) choix = { t, ls, deborde: true }; break; }
         }
-        efface.x0 = Math.max(0, efface.x0); efface.y0 = Math.max(0, efface.y0);
-        efface.x1 = Math.min(L.W - 1, efface.x1); efface.y1 = Math.min(L.H - 1, efface.y1);
-        place = { x0: efface.x0 + 6, y0: efface.y0 + 4, x1: efface.x1 - 6, y1: efface.y1 - 4 };
-        return { b, f, efface, place };
       }
-      return { b, f, efface, place: efface };
-    });
-    zones.forEach((z, i) => {
-      if (!z.f.uni) return;
-      // 2. le français est plus long : on prend la place libre dans la bulle
-      const max = { x: (z.b.x1 - z.b.x0) * 0.3 + 10, y: (z.b.y1 - z.b.y0) * 0.4 + 14 };
-      const libre = r => !zones.some((o, j) => j !== i && r.x0 - 6 < o.efface.x1 && r.x1 + 6 > o.efface.x0 && r.y0 - 6 < o.efface.y1 && r.y1 + 6 > o.efface.y0);
-      z.place = pousser(L, z.efface, max, (x0, y0, x1, y1, r) => L.part(x0, y0, x1, y1, z.f.c, 60) > 0.995 && libre(r));
-    });
-
-    for (const { f, efface: e } of zones) {
-      ctx.fillStyle = `rgb(${f.c.join()})`;
-      const m = 1;
-      ctx.beginPath();
-      ctx.roundRect(e.x0 - m, e.y0 - m, e.x1 - e.x0 + 2 * m, e.y1 - e.y0 + 2 * m, f.uni ? 2 : 10);
-      ctx.fill();
-    }
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    for (const { b, f, place: p } of zones) {
-      const w = p.x1 - p.x0, h = p.y1 - p.y0;
-      let bas = 9, haut = Math.round(cv.width / 20), choix = null;
-      while (bas <= haut) {
-        const t = (bas + haut) >> 1;
-        ctx.font = POLICE(t);
-        const ls = lignes(ctx, b.texte, w);
-        if (ls.length * t * 1.18 <= h && ls.every(l => ctx.measureText(l).width <= w)) { choix = { t, ls }; bas = t + 1; }
-        else haut = t - 1;
-      }
-      if (!choix) { ctx.font = POLICE(9); choix = { t: 9, ls: lignes(ctx, b.texte, w) }; }
+      if (!choix) { ctx.font = POLICE(11); choix = { t: 11, ls: [mots.join(' ')] }; }
       ctx.font = POLICE(choix.t);
-      const clair = f.c[0] * 0.3 + f.c[1] * 0.59 + f.c[2] * 0.11 > 128;
-      ctx.fillStyle = clair ? '#111' : '#fff';
-      const inter = choix.t * 1.18, cx = (p.x0 + p.x1) / 2;
-      let y = (p.y0 + p.y1) / 2 - (choix.ls.length - 1) * inter / 2;
-      for (const l of choix.ls) { ctx.fillText(l, cx, y); y += inter; }
+      const contour = z.surDessin || choix.deborde || (z.clair ? z.fond > 110 : z.fond < 150);
+      const inter = choix.t * 1.12, x = z.X0 + z.cx;
+      let y = z.Y0 + z.cy - (choix.ls.length - 1) * inter / 2;
+      for (const l of choix.ls) {
+        if (contour) { ctx.strokeStyle = z.clair ? '#111' : '#fff'; ctx.lineWidth = Math.max(3, choix.t * 0.24); ctx.strokeText(l, x, y); }
+        ctx.fillStyle = z.clair ? '#fff' : '#111'; ctx.fillText(l, x, y); y += inter;
+      }
     }
   }
 
@@ -390,6 +564,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
     contexte = contexte.concat(bulles.map(b => b.texte.replace(/\s+/g, ' '))).slice(-15);
 
     if (bulles.length) {
+      await chargerPolice();
       ecrire(bande, L, bulles);
       for (const p of lot) {
         if (!bulles.some(b => b.y1 + 60 > p.y && b.y0 - 60 < p.y + p.h)) continue;
@@ -483,7 +658,7 @@ Réponds uniquement par un tableau JSON d'objets {"morceau", "box_2d", "texte"},
   <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.2</small></div>`;
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 1.3</small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
