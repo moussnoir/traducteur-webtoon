@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      2.1.0
+// @version      3.0.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -25,16 +25,19 @@
   const LANGUE = 'français';
   const SELECTEUR = '.read-content img';
   // Essayés dans l'ordre : si un modèle est épuisé ou retiré, on passe au suivant.
-  // Le meilleur compromis d'abord ; la valeur est le niveau de réflexion le plus bas accepté.
+  // Niveau de réflexion le plus bas accepté par chaque modèle.
   const REFLEXION = { 'gemini-3.6-flash': 'minimal', 'gemini-3.5-flash-lite': 'minimal', 'gemini-3.1-flash-lite': 'minimal', 'gemini-3.8-flash': 'low' };
-  let MODELES = Object.keys(REFLEXION);
-  const DELAI_IA = 25000, DELAI_IMAGE = 25000;
-  const HAUTEUR_PREMIER = 2000; // premier lot plus petit : résultat visible plus vite
-  const HAUTEUR_LOT = 4000;   // hauteur max d'images envoyées par requête
+  // Lire les bulles : le plus rapide d'abord. Traduire : le meilleur d'abord.
+  const MODELES = {
+    lire: ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'],
+    traduire: ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+  };
+  const DELAI = { lire: 30000, traduire: 60000 }, DELAI_IMAGE = 25000;
+  const HAUTEUR_LOT = 3500;   // hauteur d'images analysée d'un coup
   const LARGEUR_MAX = 1000;
-  const EN_PARALLELE = 3;     // groupes traduits en même temps
-  const AVANCE_ECRANS = 12;   // écrans traduits en avance pendant la lecture
-  const CHAPITRES_EN_MEMOIRE = 40;
+  const EN_PARALLELE = 3;     // demandes de lecture en même temps
+  const REPLIQUES_MAX = 150;  // répliques par demande de traduction
+  const CHAPITRES_EN_MEMOIRE = 60;
 
   const estChapitre = /^\/manga\/[^/]+\/[^/]+/.test(location.pathname) && !/^\/manga\/page\//.test(location.pathname);
 
@@ -71,7 +74,7 @@
 
   // Le serveur d'images répond « erreur 500 » si on va trop vite : 3 à la fois, et on réessaie.
   let imagesEnCours = 0; const fileImages = [];
-  async function chargerImage(url) {
+  async function chargerBlob(url) {
     if (imagesEnCours >= 3) await new Promise(ok => fileImages.push(ok));
     imagesEnCours++;
     try {
@@ -82,7 +85,7 @@
         if (essai % 2 === 0) opts.headers = { Referer: location.origin + '/' };
         const rep = await requete(opts).catch(() => ({ status: 0 }));
         statut = rep.status;
-        if (statut === 200 && rep.response) { const bmp = await createImageBitmap(rep.response).catch(() => null); if (bmp) return bmp; }
+        if (statut === 200 && rep.response && rep.response.size > 100) return rep.response;
       }
       throw new Error('Image du site indisponible (' + (statut || 'délai') + ')');
     } finally { imagesEnCours--; const f = fileImages.shift(); if (f) f(); }
@@ -117,28 +120,29 @@
   }
 
   // ---------- IA ----------
-  const SCHEMA = {
+  const schema = champ => ({
     type: 'array',
-    items: { type: 'object', properties: { n: { type: 'integer' }, vo: { type: 'string' }, fr: { type: 'string' } }, required: ['n', 'vo', 'fr'] },
-  };
-
-  let contexte = [];
+    items: { type: 'object', properties: { n: { type: 'integer' }, [champ]: { type: 'string' } }, required: ['n', champ] },
+  });
   const modelesMorts = new Set(), repos = new Map();
 
-  function consigne(n) {
-    const titre = (document.querySelector('h1') || {}).textContent || document.title;
-    return `Tu es le traducteur attitré d'un webtoon publié en ${LANGUE}. Série et chapitre : « ${titre.trim()} ».
-Tu reçois une planche d'extraits découpés dans les pages, numérotés de 1 à ${n} (numéro rouge au-dessus de chaque extrait), dans l'ordre de lecture.
-Pour chaque numéro, recopie d'abord dans "vo" le texte exact que tu lis, en entier, puis traduis-le dans "fr" en ${LANGUE} :
-- comme un vrai dialogue de BD : naturel, vivant, jamais mot à mot ;
-- fidèle au sens, au ton et au niveau de langue, avec les bons accents et la bonne ponctuation ;
+  const consigneLire = (a, b) => `Cette planche contient des extraits de webtoon numérotés de ${a} à ${b} (numéro rouge au-dessus de chaque extrait).
+Pour chaque numéro, recopie dans "vo" le texte exact de l'extrait, en entier, dans sa langue d'origine, sans le traduire, sur une seule ligne.
+Beaucoup d'extraits sont de simples morceaux de dessin : n'invente jamais de texte. Mets "vo": "" s'il n'y a pas de texte lisible.
+Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": ${a}, "vo": "…"}].`;
+
+  const consigneTraduire = (titre, lignes, avant) => `Tu es le traducteur attitré d'un webtoon publié en ${LANGUE}. Série et chapitre : « ${titre} ».
+Voici tout le texte du chapitre, réplique par réplique, dans l'ordre de lecture. Lis d'abord l'ensemble pour comprendre la scène, qui parle à qui et sur quel ton, puis traduis chaque réplique en ${LANGUE} :
+- un vrai dialogue de BD : naturel, vivant, jamais mot à mot, avec les expressions qu'un francophone emploierait ;
+- fidèle au sens, à l'émotion et au niveau de langue, avec les bons accents et la bonne ponctuation ;
 - concis, car le texte doit tenir dans la bulle d'origine ;
-- noms propres inchangés, tutoiement ou vouvoiement cohérent d'une réplique à l'autre ;
-- les extraits se suivent : sers-toi du contexte pour les pronoms et les phrases coupées entre deux bulles.
-Beaucoup d'extraits sont de simples morceaux de dessin : n'invente jamais de texte. Mets "vo": "" et "fr": "" si l'extrait est un morceau de dessin sans texte, une onomatopée décorative, un logo, une adresse de site ou un crédit.
-Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1, "vo": "…", "fr": "…"}].` +
-      (contexte.length ? `\nRépliques juste avant, pour la cohérence :\n${contexte.join('\n')}` : '');
-  }
+- noms propres, titres et termes récurrents identiques d'un bout à l'autre ; tutoiement ou vouvoiement constant entre deux personnages ; genre des personnages respecté ;
+- quand une phrase continue sur plusieurs répliques, garde le même découpage ;
+- le texte vient d'une lecture automatique : corrige les fautes de lecture évidentes d'après le contexte.
+Mets "fr": "" pour les crédits, les adresses de sites, les logos et les onomatopées purement décoratives.
+Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1, "fr": "…"}].` +
+    (avant.length ? `\n\nDernières répliques déjà traduites, pour la continuité :\n${avant.join('\n')}` : '') +
+    `\n\nTexte à traduire :\n${lignes.map(l => `${l.n}. ${l.vo}`).join('\n')}`;
 
   function lireJSON(t) {
     const a = t.indexOf('['), b = t.lastIndexOf(']');
@@ -146,20 +150,17 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     return JSON.parse(t.slice(a, b + 1));
   }
 
-  async function demanderIA(planches, nombre) {
+  async function demanderIA(usage, parts, champ) {
     const cle = GM_getValue('cle', '');
-    const parts = [{ text: consigne(nombre) }];
-    planches.forEach(b64 => parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } }));
-
     let derniere = 'Aucun modèle disponible', minute = false;
-    for (const modele of [...MODELES]) {
+    for (const modele of [...MODELES[usage]]) {
       if (modelesMorts.has(modele)) continue;
       if ((repos.get(modele) || 0) > Date.now()) { minute = true; derniere = 'Limite Gemini par minute atteinte'; continue; }
       const nom = modele.replace('gemini-', '');
       const reflexion = { thinkingConfig: { thinkingLevel: REFLEXION[modele] } };
       // si Gemini refuse un réglage, on en retire un à la fois
       const configs = [
-        { ...reflexion, responseMimeType: 'application/json', responseJsonSchema: SCHEMA },
+        { ...reflexion, responseMimeType: 'application/json', responseJsonSchema: schema(champ) },
         { ...reflexion, responseMimeType: 'application/json' },
         reflexion, {},
       ];
@@ -167,7 +168,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
         let r;
         try {
           r = await requete({
-            method: 'POST', timeout: DELAI_IA,
+            method: 'POST', timeout: DELAI[usage],
             url: `https://generativelanguage.googleapis.com/v1beta/models/${modele}:generateContent`,
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cle },
             data: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: configs[0] }),
@@ -175,7 +176,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
         } catch (e) {
           // trop lent : modèle suivant, et celui-ci passe en dernier pour la suite
           derniere = `Gemini ${nom} : ${e.message.toLowerCase()}`;
-          MODELES = MODELES.filter(m => m !== modele).concat(modele);
+          MODELES[usage] = MODELES[usage].filter(m => m !== modele).concat(modele);
           break;
         }
         let j = {};
@@ -629,12 +630,12 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
   }
 
   // ---------- Mémoire (évite de repayer un chapitre déjà lu) ----------
-  const memoire = () => GM_getValue('m:' + location.pathname, {});
-  function memoriser(cle, bulles) {
-    const m = memoire(); m[cle] = bulles;
-    GM_setValue('m:' + location.pathname, m);
-    const idx = GM_getValue('index', []).filter(p => p !== location.pathname);
-    idx.push(location.pathname);
+  const cheminDe = u => new URL(u, location.href).pathname;
+  const memoire = chemin => { const m = GM_getValue('m:' + chemin, null); return m && m.v === 3 ? m : null; };
+  function memoriser(chemin, donnees) {
+    GM_setValue('m:' + chemin, donnees);
+    const idx = GM_getValue('index', []).filter(p => p !== chemin);
+    idx.push(chemin);
     while (idx.length > CHAPITRES_EN_MEMOIRE) GM_setValue('m:' + idx.shift(), undefined);
     GM_setValue('index', idx);
   }
@@ -663,159 +664,256 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     });
   }
 
-  // ---------- Planches d'extraits numérotés ----------
-  function planches(bande, blocs) {
-    const LARG = 1000, HAUT = 1400, out = [];
-    let c = null, ctx, x = 0, y = 0, rang = 0;
-    const fermer = () => {
-      if (!c) return;
-      const f = toile(LARG, Math.max(64, Math.min(HAUT, y + rang + 8)));
-      f.getContext('2d').drawImage(c, 0, 0); out.push(versB64(f)); c = null;
-    };
-    const ouvrir = () => { c = toile(LARG, HAUT); ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, LARG, HAUT); x = 8; y = 8; rang = 0; };
-    blocs.forEach((b, i) => {
-      const m = Math.round(b.hl * 0.9 + 4);
-      const x0 = Math.max(0, b.x0 - m), y0 = Math.max(0, b.y0 - m), w = Math.min(bande.width, b.x1 + m) - x0, h = Math.min(bande.height, b.y1 + m) - y0;
-      const e = Math.min(Math.max(0.6, Math.min(1.7, 24 / b.hl)), (LARG - 16) / w, (HAUT - 60) / h), W = Math.round(w * e), H = Math.round(h * e);
-      if (!c) ouvrir();
-      if (x + W > LARG - 8) { x = 8; y += rang + 10; rang = 0; }
-      if (y + H + 34 > HAUT) { fermer(); ouvrir(); }
-      ctx.fillStyle = '#d00'; ctx.font = '700 24px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
-      ctx.fillText(String(i + 1), x, y);
-      ctx.drawImage(bande, x0, y0, w, h, x, y + 28, W, H);
-      ctx.strokeStyle = '#d00'; ctx.lineWidth = 2; ctx.strokeRect(x, y + 28, W, H);
-      x += Math.max(W, 40) + 14; rang = Math.max(rang, H + 28);
-    });
-    fermer();
-    return out;
-  }
-
-  // ---------- Traitement d'un lot ----------
   const versBlob = cv => new Promise((ok, ko) => cv.toBlob(b => (b ? ok(b) : ko(new Error('Image trop grande'))), 'image/jpeg', 0.92));
   const versB64 = cv => cv.toDataURL('image/jpeg', 0.75).split(',')[1];
   const toile = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
 
-  async function traiter(lot) {
-    // Les images consécutives sont recollées : une bulle à cheval sur deux images redevient entière.
-    const W = Math.min(LARGEUR_MAX, Math.max(...lot.map(p => p.bmp.width)));
-    let y = 0;
-    for (const p of lot) { p.y = y; p.h = Math.round(p.bmp.height * W / p.bmp.width); y += p.h; }
-    const bande = toile(W, y), ctx = bande.getContext('2d', { willReadFrequently: true });
-    for (const p of lot) ctx.drawImage(p.bmp, 0, p.y, W, p.h);
-    const L = lecteur(bande);
-
-    const cle = '2:' + lot.map(p => p.url.split('/').pop()).join('|');
-    let bulles = memoire()[cle];
-    if (!bulles) {
-      const blocs = await repererEnFond(L);
-      bulles = [];
-      if (blocs.length) {
-        const rep = await demanderIA(planches(bande, blocs), blocs.length);
-        for (const { n, vo, fr } of rep) {
-          const b = blocs[n - 1], texte = String(fr || '').trim();
-          if (!b || !/[\p{L}\p{N}!?]/u.test(texte) || bulles.some(o => o.n === n)) continue;
-          // le texte lu doit correspondre au nombre de lettres repérées, sinon c'est du dessin
-          const lu = (String(vo || '').match(/[\p{L}\p{N}!?]/gu) || []).length;
-          if (lu < 2 || lu < b.n * 0.15 || lu > b.n * 4 + 6) continue;
-          bulles.push({ n, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: b.lisse, hl: b.hl, texte });
-        }
-      }
-      if (bulles.length || !blocs.length) memoriser(cle, bulles);
-    }
-    contexte = contexte.concat(bulles.map(b => b.texte.replace(/\s+/g, ' '))).slice(-15);
-
-    if (bulles.length) {
-      await chargerPolice();
-      ecrire(bande, L, bulles);
-      for (const p of lot) {
-        if (!bulles.some(b => b.y1 + 60 > p.y && b.y0 - 60 < p.y + p.h)) continue;
-        const c = toile(W, p.h); c.getContext('2d').drawImage(bande, 0, p.y, W, p.h, 0, 0, W, p.h);
-        p.fr = URL.createObjectURL(await versBlob(c));
-      }
-    }
-    for (const p of lot) { p.bmp.close(); p.bmp = p.charge = null; p.fini = true; afficher(p); }
+  // ---------- Planches d'extraits numérotés ----------
+  // On y colle les textes découpés de tout le chapitre ; chaque planche pleine part aussitôt en lecture.
+  function classeur(surPlanche) {
+    const LARG = 1000, HAUT = 1400, MAX = 32;
+    let c = null, ctx, x = 0, y = 0, rang = 0, premier = 0, dernier = 0;
+    const fermer = () => {
+      if (!c) return;
+      const f = toile(LARG, Math.max(64, Math.min(HAUT, y + rang + 8)));
+      f.getContext('2d').drawImage(c, 0, 0); c.width = 0; c = null;
+      surPlanche(versB64(f), premier, dernier);
+    };
+    const ouvrir = n => { c = toile(LARG, HAUT); ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, LARG, HAUT); x = 8; y = 8; rang = 0; premier = n; };
+    const ajouter = (bande, b, n) => {
+      const m = Math.round(b.hl * 0.9 + 4);
+      const x0 = Math.max(0, b.x0 - m), y0 = Math.max(0, b.y0 - m), w = Math.min(bande.width, b.x1 + m) - x0, h = Math.min(bande.height, b.y1 + m) - y0;
+      const e = Math.min(Math.max(0.6, Math.min(1.7, 24 / b.hl)), (LARG - 16) / w, (HAUT - 60) / h), W = Math.round(w * e), H = Math.round(h * e);
+      if (c && dernier - premier + 1 >= MAX) fermer();
+      if (!c) ouvrir(n);
+      if (x + W > LARG - 8) { x = 8; y += rang + 10; rang = 0; }
+      if (y + H + 34 > HAUT) { fermer(); ouvrir(n); }
+      ctx.fillStyle = '#d00'; ctx.font = '700 24px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      ctx.fillText(String(n), x, y);
+      ctx.drawImage(bande, x0, y0, w, h, x, y + 28, W, H);
+      ctx.strokeStyle = '#d00'; ctx.lineWidth = 2; ctx.strokeRect(x, y + 28, W, H);
+      x += Math.max(W, 56) + 14; rang = Math.max(rang, H + 28); dernier = n;
+    };
+    return { ajouter, fermer };
   }
 
-  // ---------- Boucle de lecture ----------
-  let actif = false, vf = true, enCours = false;
-  const pages = [];
+  // ---------- Images du chapitre ----------
+  // Garde les fichiers (légers) et ne décode que ce qui sert, pour ménager la mémoire du téléphone.
+  function reserve(urls) {
+    const blobs = new Map();
+    const blob = i => {
+      if (!blobs.has(i)) { const p = chargerBlob(urls[i]); p.catch(() => {}); blobs.set(i, p); }
+      return blobs.get(i);
+    };
+    return {
+      n: urls.length,
+      avancer: (i, k = 4) => { for (let j = i; j < Math.min(urls.length, i + k); j++) blob(j); },
+      image: async i => createImageBitmap(await blob(i)),
+      oublier: i => blobs.delete(i),
+    };
+  }
+
+  // Recolle des images consécutives : une bulle à cheval sur deux images redevient entière.
+  function recoller(bmps) {
+    const W = Math.min(LARGEUR_MAX, Math.max(...bmps.map(b => b.width))), zones = [];
+    let y = 0;
+    for (const b of bmps) { const h = Math.round(b.height * W / b.width); zones.push({ y, h }); y += h; }
+    const bande = toile(W, y), ctx = bande.getContext('2d', { willReadFrequently: true });
+    bmps.forEach((b, i) => { ctx.drawImage(b, 0, zones[i].y, W, zones[i].h); b.close(); });
+    return { bande, zones, W };
+  }
+
+  // Réunit les images à partir de i, en ne s'arrêtant qu'entre deux images au bord vide.
+  async function groupe(res, i) {
+    const bmps = []; let h = 0, k = i;
+    for (; k < res.n; k++) {
+      res.avancer(k);
+      let b;
+      try { b = await res.image(k); } catch (e) { if (!bmps.length) return { bmps, suite: i + 1, erreur: e }; break; }
+      const hp = b.height * Math.min(LARGEUR_MAX, b.width) / b.width;
+      if (bmps.length && h + hp > HAUTEUR_LOT && (h + hp > HAUTEUR_LOT * 2 || basVide(bmps[bmps.length - 1]))) { b.close(); break; }
+      bmps.push(b); h += hp;
+    }
+    return { bmps, suite: k };
+  }
+
+  // ---------- Demandes avec reprise ----------
+  class Arret extends Error {}
+  async function insister(faire, dire, continuer) {
+    for (let essai = 0; ; essai++) {
+      if (!continuer()) throw new Arret();
+      try { return await faire(); } catch (e) {
+        if (e.cle || e.fatal || e.passer || /Quota/.test(e.message) || essai >= 4) throw e;
+        dire(e.attendre ? 'Limite Gemini, reprise dans 20 s' : e.message);
+        await pause(e.attendre ? 20000 : 2000 * (essai + 1));
+      }
+    }
+  }
+
+  // Une seule scène refusée ne doit pas bloquer le chapitre : on coupe en deux jusqu'à l'isoler.
+  async function traduireLignes(titre, lignes, avant, dire, continuer) {
+    if (!lignes.length) return [];
+    try {
+      const rep = await insister(() => demanderIA('traduire', [{ text: consigneTraduire(titre, lignes, avant) }], 'fr'), dire, continuer);
+      const ok = rep.filter(r => lignes.some(l => l.n === r.n));
+      const vus = new Set(ok.map(r => r.n)), oublies = lignes.filter(l => !vus.has(l.n));
+      if (oublies.length && ok.length) return ok.concat(await traduireLignes(titre, oublies, ok.slice(-12).map(r => r.fr).filter(Boolean), dire, continuer));
+      return ok;
+    } catch (e) {
+      if (!e.passer) throw e;
+      if (lignes.length <= 6) return []; // passage refusé : il reste en version originale
+      const m = lignes.length >> 1, un = await traduireLignes(titre, lignes.slice(0, m), avant, dire, continuer);
+      return un.concat(await traduireLignes(titre, lignes.slice(m), un.slice(-12).map(r => r.fr).filter(Boolean), dire, continuer));
+    }
+  }
+
+  // ---------- Préparation d'un chapitre complet ----------
+  async function preparerChapitre({ chemin, titre, res, dire, continuer, garder }) {
+    const lots = [], vo = new Map(), lectures = [], serie = chemin.split('/')[2];
+    let n = 0, enVol = 0, panne = null, file = [];
+    const lecture = async (b64, a, b) => {
+      if (enVol >= EN_PARALLELE) await new Promise(ok => file.push(ok));
+      enVol++;
+      try {
+        if (panne) return;
+        const rep = await insister(() => demanderIA('lire', [{ text: consigneLire(a, b) }, { inlineData: { mimeType: 'image/jpeg', data: b64 } }], 'vo'), dire, continuer);
+        for (const r of rep) if (r.n >= a && r.n <= b) vo.set(r.n, String(r.vo || '').replace(/\s+/g, ' ').trim());
+      } catch (e) { if (!e.passer) panne = panne || e; } finally { enVol--; const f = file.shift(); if (f) f(); }
+    };
+    const planche = classeur((b64, a, b) => lectures.push(lecture(b64, a, b)));
+
+    for (let i = 0; i < res.n;) {
+      if (!continuer()) throw new Arret();
+      if (panne) throw panne;
+      dire(`Lecture du chapitre ${i}/${res.n}`);
+      const { bmps, suite } = await groupe(res, i);
+      if (bmps.length) {
+        const nb = bmps.length, { bande } = recoller(bmps), blocs = await repererEnFond(lecteur(bande));
+        const bulles = blocs.map(b => ({ n: ++n, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: +b.lisse.toFixed(3), hl: b.hl, lettres: b.n }));
+        bulles.forEach(b => planche.ajouter(bande, b, b.n));
+        lots.push({ de: i, nb, bulles });
+        bande.width = 0;
+      }
+      if (!garder) for (let k = i; k < suite; k++) res.oublier(k);
+      i = suite;
+      await pause(0);
+    }
+    planche.fermer();
+    dire('Lecture des bulles…');
+    await Promise.all(lectures);
+    if (panne) throw panne;
+
+    // le texte lu doit correspondre au nombre de lettres repérées, sinon c'est du dessin
+    const toutes = lots.flatMap(l => l.bulles), lignes = [];
+    for (const b of toutes) {
+      const t = vo.get(b.n) || '', lu = (t.match(/[\p{L}\p{N}!?]/gu) || []).length;
+      if (lu >= 2 && lu >= b.lettres * 0.15 && lu <= b.lettres * 4 + 6) lignes.push({ n: b.n, vo: t });
+    }
+    if (toutes.length > 5 && !vo.size) throw new Error("Gemini n'a rien pu lire");
+
+    const fr = new Map();
+    let avant = GM_getValue('s:' + serie, []);
+    for (let k = 0; k < lignes.length; k += REPLIQUES_MAX) {
+      dire(`Traduction du chapitre (${lignes.length} répliques)…`);
+      const rep = await traduireLignes(titre, lignes.slice(k, k + REPLIQUES_MAX), avant, dire, continuer);
+      rep.forEach(r => fr.set(r.n, String(r.fr || '').trim()));
+      avant = rep.map(r => String(r.fr || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(-15);
+    }
+    if (lignes.length > 5 && !fr.size) { const e = new Error('Gemini refuse ce chapitre'); e.fatal = true; throw e; }
+    if (avant.length) GM_setValue('s:' + serie, avant);
+
+    const donnees = { v: 3, pages: res.n, lots: lots.map(l => ({ de: l.de, nb: l.nb, bulles: l.bulles
+      .map(b => ({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, sens: b.sens, lisse: b.lisse, hl: b.hl, texte: fr.get(b.n) || '' }))
+      .filter(b => /[\p{L}\p{N}!?]/u.test(b.texte)) })) };
+    memoriser(chemin, donnees);
+    return donnees;
+  }
+
+  // ---------- Lecture à l'écran ----------
+  let actif = false, vf = true, enCours = false, suivantLance = false;
+  let pages = [];
 
   function afficher(p) {
     const src = vf && p.fr ? p.fr : p.url;
-    if (!p.fini || p.img.src === src) return;
+    if (!p.fr || p.img.src === src) return;
     ['srcset', 'data-src', 'data-lazy-src', 'data-original'].forEach(a => p.img.removeAttribute(a));
     p.img.src = src;
   }
 
-  function recenser() {
-    document.querySelectorAll(SELECTEUR).forEach(img => {
-      if (!pages.some(p => p.img === img)) pages.push({ img, url: urlImage(img) });
-    });
-  }
-
-  const precharger = p => {
-    if (!p.charge) { p.charge = chargerImage(p.url); p.charge.catch(() => {}); }
-    return p.charge;
-  };
-
-  // Réunit les images suivantes en un groupe, sans couper de bulle entre deux groupes.
-  async function preparerLot(i) {
-    const max = pages.some(p => p.pris) ? HAUTEUR_LOT : HAUTEUR_PREMIER, lot = [];
-    let h = 0;
-    for (let k = i; k < pages.length && !pages[k].pris; k++) {
-      const p = pages[k];
-      try { p.bmp = await precharger(p); } catch (e) {
-        p.charge = null;
-        if (lot.length) break;
-        p.rates = (p.rates || 0) + 1;
-        if (p.rates > 3) p.pris = p.fini = true; // image cassée : on la laisse telle quelle
-        throw e;
-      }
-      const hp = p.bmp.height * Math.min(LARGEUR_MAX, p.bmp.width) / p.bmp.width;
-      if (lot.length && h + hp > max && (h + hp > max * 1.8 || basVide(lot[lot.length - 1].bmp))) break;
-      lot.push(p); h += hp;
+  async function mettreEnPage(donnees, res) {
+    await chargerPolice();
+    const reste = donnees.lots.filter(l => l.bulles.length && !pages[l.de].fr), total = reste.length;
+    while (reste.length && actif) {
+      // d'abord ce que tu es en train de regarder, puis la suite
+      const dist = l => { const r = pages[l.de].img.getBoundingClientRect(), f = pages[l.de + l.nb - 1].img.getBoundingClientRect(); return f.bottom < 0 ? 1e6 - f.bottom : Math.max(0, r.top); };
+      reste.sort((a, b) => dist(a) - dist(b));
+      const l = reste.shift();
+      etat(`Mise en page ${total - reste.length}/${total}`);
+      try {
+        const bmps = []; for (let k = 0; k < l.nb; k++) { res.avancer(l.de + k); bmps.push(await res.image(l.de + k)); }
+        const { bande, zones, W } = recoller(bmps);
+        ecrire(bande, lecteur(bande), l.bulles);
+        for (let k = 0; k < l.nb; k++) {
+          const z = zones[k], p = pages[l.de + k];
+          if (l.bulles.some(b => b.y1 + 60 > z.y && b.y0 - 60 < z.y + z.h)) {
+            const c = toile(W, z.h); c.getContext('2d').drawImage(bande, 0, z.y, W, z.h, 0, 0, W, z.h);
+            p.fr = URL.createObjectURL(await versBlob(c)); c.width = 0; afficher(p);
+          }
+          res.oublier(l.de + k);
+        }
+        bande.width = 0;
+      } catch (e) { console.warn('[Traducteur FR] mise en page', e); }
+      await pause(0);
     }
-    return lot;
   }
 
-  async function boucle() {
+  const titreDe = doc => ((doc.querySelector('h1') || {}).textContent || doc.title || '').replace(/\s+/g, ' ').trim();
+
+  async function lancer() {
     if (enCours) return;
     enCours = true;
-    let echecs = 0, vols = 0, simultanes = EN_PARALLELE, reprise = 0, note = '', noteFin = 0;
-    const debut = Date.now();
-    const noter = t => { note = t; noteFin = Date.now() + 4000; };
-    const lancer = lot => {
-      vols++;
-      lot.forEach(p => { p.pris = true; });
-      traiter(lot).then(() => { echecs = 0; if (simultanes < EN_PARALLELE && Date.now() > reprise + 60000) simultanes++; }, e => {
-        console.warn('[Traducteur FR]', e);
-        if (e.passer) { lot.forEach(p => { p.fini = true; }); noter(e.message + ', je continue'); return; }
-        lot.forEach(p => { p.pris = false; });
-        if (e.cle) { GM_setValue('cle', ''); arreter(e.message + '. Touche FR pour la ressaisir.'); return; }
-        echecs++;
-        if (e.fatal || /Quota/.test(e.message) || echecs > 8) { arreter(e.message); return; }
-        if (e.attendre) { simultanes = 1; reprise = Date.now() + 20000; noter('Limite Gemini, reprise dans 20 s'); } else { reprise = Date.now() + 2000; noter(e.message); }
-      }).finally(() => { vols--; });
-    };
-
-    while (actif) {
-      recenser();
-      const limite = innerHeight * (1 + AVANCE_ECRANS), pos = pages.map(p => p.img.getBoundingClientRect());
-      const faites = pages.filter(p => p.fini).length;
-      const i = pages.findIndex((p, k) => !p.pris && pos[k].bottom > -innerHeight);
-      if (pages.length && faites === pages.length) { etat('Chapitre traduit', 3000); break; }
-      if (!pages.length && Date.now() - debut > 8000) { etat('Aucune image trouvée', 6000); break; }
-
-      const visible = pages.some((p, k) => !p.fini && pos[k].bottom > 0 && pos[k].top < innerHeight * 2);
-      etat(Date.now() < noteFin ? note : vols && visible ? `Traduction… ${faites}/${pages.length}` : '');
-
-      if (i < 0 || pos[i].top > limite || vols >= simultanes || Date.now() < reprise) { await pause(200); continue; }
-      for (let k = i, n = 0; k < pages.length && n < 4; k++, n++) if (!pages[k].pris) precharger(pages[k]);
-      try { lancer(await preparerLot(i)); } catch (e) {
-        noter(e.message); await pause(1500);
+    try {
+      const imgs = [...document.querySelectorAll(SELECTEUR)];
+      if (!pages.length) pages = imgs.map(img => ({ img, url: urlImage(img) }));
+      if (!pages.length) { etat('Aucune image trouvée sur cette page', 6000); return; }
+      const res = reserve(pages.map(p => p.url));
+      let donnees = memoire(location.pathname);
+      if (!donnees || donnees.pages !== pages.length) {
+        donnees = await preparerChapitre({ chemin: location.pathname, titre: titreDe(document), res, dire: etat, continuer: () => actif, garder: true });
       }
-    }
-    enCours = false;
+      await mettreEnPage(donnees, res);
+      if (!actif) return;
+      etat('Chapitre prêt', 4000);
+      surveillerSuite();
+    } catch (e) {
+      if (e instanceof Arret) return;
+      console.warn('[Traducteur FR]', e);
+      if (e.cle) { GM_setValue('cle', ''); arreter(e.message + '. Touche FR pour la ressaisir.'); } else arreter(e.message + '. Touche FR pour réessayer.');
+    } finally { enCours = false; }
+  }
+
+  // Quand tu as lu le tiers du chapitre, le suivant se prépare en arrière-plan.
+  function surveillerSuite() {
+    if (suivantLance) return;
+    const lien = document.querySelector('a.navi-change-chapter-btn-next, a[class*="btn-next"]');
+    if (!lien || !lien.href || !/^\/manga\/[^/]+\/[^/]+/.test(cheminDe(lien.href)) || new URL(lien.href).host !== location.host) return;
+    const guetter = async () => {
+      const repere = pages[Math.floor(pages.length / 3)].img.getBoundingClientRect();
+      if (suivantLance || !actif || repere.top > innerHeight) return;
+      suivantLance = true; removeEventListener('scroll', guetter);
+      const chemin = cheminDe(lien.href);
+      if (memoire(chemin)) return;
+      try {
+        const r = await requete({ method: 'GET', url: lien.href, timeout: DELAI_IMAGE });
+        if (r.status !== 200) return;
+        const doc = new DOMParser().parseFromString(r.responseText, 'text/html');
+        const urls = [...doc.querySelectorAll(SELECTEUR)].map(urlImage);
+        if (!urls.length) return;
+        await preparerChapitre({ chemin, titre: titreDe(doc), res: reserve(urls), dire: () => {}, continuer: () => actif, garder: false });
+        etat('Chapitre suivant prêt', 4000);
+      } catch (e) { console.warn('[Traducteur FR] chapitre suivant', e); }
+    };
+    addEventListener('scroll', guetter, { passive: true }); guetter();
   }
 
   // ---------- Bouton ----------
@@ -838,7 +936,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
   <div id="cle" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 2.1</small></div>`;
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 3.0</small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input');
 
@@ -862,7 +960,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     if (!GM_getValue('cle', '')) { demanderCle(); return; }
     if (!estChapitre) { etat('Clé enregistrée. Ouvre un chapitre pour traduire.', 6000); return; }
     actif = true; vf = true; GM_setValue('auto', true);
-    peindre(); pages.forEach(afficher); boucle();
+    peindre(); pages.forEach(afficher); lancer();
   }
 
   // 1er appui : traduire. Appuis suivants : basculer français / original.
@@ -874,12 +972,12 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro : [{"n": 1,
     if (!actif) { demarrer(); return; }
     vf = !vf; peindre(); pages.forEach(afficher);
     etat(vf ? 'Français' : 'Original', 1500);
-    if (vf) boucle();
+    if (vf) lancer();
   };
 
   GM_registerMenuCommand('Changer la clé Gemini', demanderCle);
   GM_registerMenuCommand('Arrêter la traduction automatique', () => arreter('Traduction arrêtée'));
-  GM_registerMenuCommand('Retraduire ce chapitre', () => { GM_setValue('m:' + location.pathname, {}); location.reload(); });
+  GM_registerMenuCommand('Retraduire ce chapitre', () => { GM_setValue('m:' + location.pathname, undefined); location.reload(); });
 
   function installer() {
     document.body.appendChild(hote);
