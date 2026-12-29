@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traducteur Webtoon FR
 // @namespace    traducteur-webtoon-fr
-// @version      4.0.0
+// @version      4.1.0
 // @description  Traduit les bulles en français et écrit le texte directement dans l'image
 // @match        https://mangadna.com/*
 // @match        https://www.mangadna.com/*
@@ -39,12 +39,12 @@
   const DELAI = { lire: 30000, vite: 40000, soigne: 120000 }, DELAI_IMAGE = 25000;
   const CHAPITRES_AVANCE = 3; // chapitres préparés pendant la lecture
   const RESERVE = 80;         // demandes Lite gardées pour la lecture en direct
-  const CHAPITRES_STOCKES = 15; // chapitres dont les images finies restent sur le téléphone
+  const CHAPITRES_STOCKES = 60; // chapitres dont les images finies restent sur le téléphone
   const HAUTEUR_LOT = 3500;   // hauteur d'images analysée d'un coup
   const LARGEUR_MAX = 1000;
   const EN_PARALLELE = 4;     // demandes à Gemini en même temps
   const REPLIQUES_LOT = 40;   // répliques par demande de traduction
-  const CHAPITRES_EN_MEMOIRE = 60;
+  const CHAPITRES_EN_MEMOIRE = 150;
 
   const estSerie = /^\/manga\/[^/]+\/?$/.test(location.pathname) && location.pathname !== '/manga/page';
   const estChapitre = /^\/manga\/[^/]+\/[^/]+/.test(location.pathname) && !/^\/manga\/page\//.test(location.pathname);
@@ -494,7 +494,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
     avancerTraduction();
     for (let k = 0; k < traductions.length; k++) await traductions[k];
     verifier(); marque('traduction');
-    if (total > 5 && ![...fr.values()].some(Boolean)) { const e = new Error('Gemini refuse ce chapitre'); e.fatal = true; throw e; }
+    if (total > 5 && ![...fr.values()].some(Boolean)) { const e = new Error('Gemini refuse ce chapitre'); e.fatal = true; e.chapitre = true; throw e; }
 
     const fin = [...fr].sort((a, b) => a[0] - b[0]).map(e => e[1]).filter(Boolean).slice(-15);
     if (fin.length) GM_setValue('s:' + serie, fin);
@@ -529,10 +529,28 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
       lire: sur(async chemin => attendre((await table('readonly')).get(chemin))),
       contient: sur(async chemin => !!(await attendre((await table('readonly')).count(chemin)))),
       effacer: sur(async chemin => attendre((await table('readwrite')).delete(chemin))),
+      prets: sur(async () => attendre((await table('readonly')).index('date').getAllKeys())),
+      // Renvoie true seulement si les images sont vraiment enregistrées.
       ecrire: sur(async (chemin, nb, images) => {
-        await attendre((await table('readwrite')).put({ chemin, nb, images, date: Date.now() }));
+        for (let essai = 0; ; essai++) {
+          try {
+            const t = await table('readwrite');
+            await new Promise((ok, ko) => {
+              const tx = t.transaction; tx.oncomplete = ok; tx.onerror = tx.onabort = () => ko(tx.error || new Error('enregistrement refusé'));
+              t.put({ chemin, nb, images, date: Date.now() });
+            });
+            break;
+          } catch (e) {
+            // plus de place : on libère d'abord les chapitres déjà lus
+            const lus = GM_getValue('finis', []), cles = await attendre((await table('readonly')).index('date').getAllKeys());
+            const c = cles.find(k => k !== chemin && lus.includes(k));
+            if (!c || essai > 20) throw e;
+            await attendre((await table('readwrite')).delete(c));
+          }
+        }
         const cles = await attendre((await table('readonly')).index('date').getAllKeys());
         for (const c of cles.slice(0, Math.max(0, cles.length - CHAPITRES_STOCKES))) await attendre((await table('readwrite')).delete(c));
+        return true;
       }),
     };
   })();
@@ -565,6 +583,24 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
   }
   const montrer = (i, blob) => { const p = pages[i]; if (p.fr) URL.revokeObjectURL(p.fr); p.fr = URL.createObjectURL(blob); afficher(p); };
 
+  // Un chapitre lu jusqu'au bout est effacé quand tu en as terminé un autre et que tu passes à la suite.
+  let suiviFin = false;
+  function suivreFin(chemin) {
+    if (suiviFin) return; suiviFin = true;
+    const voir = () => {
+      const p = pages[pages.length - 1];
+      if (!p || !p.fr && !pages.some(x => x.fr) || scrollY < innerHeight || p.img.getBoundingClientRect().top > innerHeight) return;
+      window.removeEventListener('scroll', voir);
+      GM_setValue('finis', GM_getValue('finis', []).filter(c => c !== chemin).concat(chemin).slice(-200));
+    };
+    window.addEventListener('scroll', voir, { passive: true });
+  }
+  async function effacerLus(chemin) {
+    const lus = GM_getValue('finis', []).filter(c => c !== chemin);
+    const prets = new Set(await stock.prets() || []);
+    for (const c of lus.slice(0, -1)) if (prets.has(c)) await stock.effacer(c);
+  }
+
   const titreDe = doc => ((doc.querySelector('h1') || {}).textContent || doc.title || '').replace(/\s+/g, ' ').trim();
 
   async function lancer() {
@@ -576,6 +612,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
       if (!pages.length) pages = imgs.map(img => ({ img, url: urlImage(img) }));
       if (!pages.length) { etat('Aucune image trouvée sur cette page', 6000); return; }
       GM_setValue('lu:' + chemin.split('/')[2], chemin);
+      suivreFin(chemin); effacerLus(chemin);
       if (pages.some(p => p.fr)) { pages.forEach(afficher); prendreAvance(); return; }
 
       const tout = await stock.lire(chemin);
@@ -629,7 +666,7 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
     dire('Mise en page…');
     const images = {};
     await Promise.all(donnees.lots.filter(l => l.bulles.length).map(l => rendreLot(res, l, (i, b) => { images[i] = b; }, false)));
-    await stock.ecrire(chemin, urls.length, images);
+    if (!await stock.ecrire(chemin, urls.length, images)) { const e = new Error("Plus assez de place sur le téléphone"); e.fatal = true; throw e; }
     return { suivant, neuf: true };
   }
 
@@ -654,37 +691,88 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
     document.querySelectorAll('a[href]').forEach(a => { const c = cheminDe(a.href); if (c.startsWith(base) && c.length > base.length && !vus.has(c)) vus.set(c, { chemin: c, nom: a.textContent.replace(/\s+/g, ' ').trim() || c.split('/').pop() }); });
     return [...vus.values()].reverse(); // le site liste du plus récent au plus ancien
   };
-  function ouvrirSerie() {
+  const cleFile = () => 'file:' + location.pathname.split('/')[2];
+  // Chaque onglet a son numéro, gardé quand la page se recharge : on ne se bloque pas soi-même.
+  const onglet = (() => { try { return sessionStorage.trfr || (sessionStorage.trfr = String(Math.random())); } catch (e) { return 'x'; } })();
+  const battre = () => GM_setValue('battement', { t: Date.now(), onglet });
+  const autreOnglet = () => { const b = GM_getValue('battement', null); return !!b && b.onglet !== onglet && Date.now() - b.t < 30000; };
+
+  async function ouvrirSerie() {
     const l = chapitresSerie();
     if (!l.length) { etat('Aucun chapitre trouvé sur cette page', 5000); return; }
     const lu = l.findIndex(c => c.chemin === GM_getValue('lu:' + location.pathname.split('/')[2], ''));
+    const prets = new Set(await stock.prets() || []);
     depart.textContent = '';
-    l.forEach((c, i) => { const o = document.createElement('option'); o.value = i; o.textContent = c.nom; depart.appendChild(o); });
-    depart.value = String(Math.min(l.length - 1, lu + 1));
-    $('#infoquota').textContent = `Quota estimé restant : environ ${Math.floor(Math.max(0, quota.reste() - RESERVE) / 6)} chapitres aujourd'hui.`;
+    l.forEach((c, i) => { const o = document.createElement('option'); o.value = i; o.textContent = (prets.has(c.chemin) ? '✓ ' : '') + c.nom; depart.appendChild(o); });
+    // premier chapitre ni lu ni déjà prêt
+    let d = lu + 1; while (d < l.length - 1 && prets.has(l[d].chemin)) d++;
+    depart.value = String(Math.min(l.length - 1, d));
+    const file = GM_getValue(cleFile(), null);
+    $('#reprendre').hidden = !file;
+    if (file) $('#reprendre').textContent = `Reprendre (${file.length} restants)`;
+    $('#infoquota').textContent = `Quota estimé restant : environ ${Math.floor(Math.max(0, quota.reste() - RESERVE) / 10)} chapitres aujourd'hui. ${prets.size} gardés sur ${CHAPITRES_STOCKES}.`;
     serie.hidden = false;
   }
-  async function preparerSerie(nb) {
-    const l = chapitresSerie().slice(+depart.value, +depart.value + nb);
-    serie.hidden = true; actif = true; GM_setValue('auto', true); peindre();
-    let verrou = null, faits = 0;
-    try { verrou = await navigator.wakeLock.request('screen'); } catch (e) { /* l'écran peut s'éteindre */ }
-    try {
-      for (const c of l) {
-        if (quota.reste() < RESERVE) throw new Error(`Quota du jour presque épuisé, il repart à ${quota.retour()}`);
-        const dire = t => etat(`${c.nom} (${faits + 1}/${l.length}) : ${t}`);
-        dire('chargement…');
-        await insisterChapitre(() => preparerAilleurs(location.origin + c.chemin, dire, () => actif));
-        faits++;
+  const preparerSerie = nb => preparerFile(chapitresSerie().slice(+depart.value, +depart.value + nb));
+
+  // La liste restante est enregistrée après chaque chapitre : si l'onglet se ferme, on repart de là.
+  async function preparerFile(l) {
+    if (actif) return;
+    serie.hidden = true;
+    if (autreOnglet()) { etat('Une préparation tourne dans un autre onglet. Si tu viens de le fermer, réessaie dans 30 secondes.', 10000); return; }
+    actif = true; GM_setValue('auto', true); GM_setValue('stop:' + cleFile(), undefined); peindre();
+    const cle = cleFile(), total = l.length, rates = [];
+    let reste = l.slice(), faits = 0, suite = 0, verrou = null;
+    GM_setValue(cle, reste); battre();
+    const coeur = setInterval(battre, 10000), quitter = () => GM_setValue('battement', null);
+    window.addEventListener('pagehide', quitter);
+    const eveil = async () => { try { if (document.visibilityState === 'visible') verrou = await navigator.wakeLock.request('screen'); } catch (e) { /* l'écran peut s'éteindre */ } };
+    const dormir = () => { if (verrou) verrou.release().catch(() => {}); verrou = null; };
+    document.addEventListener('visibilitychange', eveil);
+    const attendreQuota = async () => {
+      dormir();
+      while (quota.reste() < RESERVE) {
+        etat(`${faits}/${total} chapitres prêts. Quota du jour atteint, reprise à ${quota.retour()} si cet onglet reste ouvert, sinon en rouvrant cette page.`);
+        for (let k = 0; k < 30; k++) { if (!actif) throw new Arret(); await pause(1000); }
       }
-      etat(`${faits} chapitres prêts, tu peux lire`);
+      await eveil();
+    };
+    await eveil();
+    try {
+      while (reste.length) {
+        if (!actif) throw new Arret();
+        const c = reste[0], dire = t => etat(`${c.nom} (${total - reste.length + 1}/${total}) : ${t}`);
+        try {
+          if (!await stock.contient(c.chemin)) {
+            if (quota.reste() < RESERVE) await attendreQuota();
+            dire('chargement…');
+            await insisterChapitre(() => preparerAilleurs(location.origin + c.chemin, dire, () => actif));
+          }
+          faits++; suite = 0;
+        } catch (e) {
+          if (e instanceof Arret || e.cle || e.fatal && !e.chapitre) throw e;
+          if (/Quota/.test(e.message) && quota.reste() < RESERVE) { await attendreQuota(); continue; }
+          if (/Quota/.test(e.message)) throw e;
+          console.warn('[Traducteur FR] chapitre', c.nom, e);
+          // un chapitre abîmé est sauté ; deux de suite, c'est plutôt la connexion
+          if (++suite >= 2) { reste = [rates.pop(), ...reste]; GM_setValue(cle, reste); throw e; }
+          rates.push(c);
+        }
+        reste = reste.slice(1); GM_setValue(cle, reste.length ? reste : undefined);
+      }
+      etat(`${faits} chapitres prêts, tu peux lire` + (rates.length ? `. Non préparés : ${rates.map(c => c.nom).join(', ')}` : ''));
     } catch (e) {
-      if (!(e instanceof Arret)) { console.warn('[Traducteur FR] série', e); etat(`${faits}/${l.length} chapitres prêts. ${e.message}`); }
+      if (!(e instanceof Arret)) { console.warn('[Traducteur FR] série', e); etat(`${faits}/${total} chapitres prêts. ${e.message}. Touche FR pour reprendre.`); }
       if (e.cle) GM_setValue('cle', '');
-    } finally { actif = false; peindre(); if (verrou) verrou.release().catch(() => {}); }
+    } finally {
+      clearInterval(coeur); quitter(); window.removeEventListener('pagehide', quitter); document.removeEventListener('visibilitychange', eveil);
+      actif = false; peindre(); dormir();
+    }
   }
   async function insisterChapitre(f) {
-    try { return await f(); } catch (e) { if (e instanceof Arret || e.cle || e.fatal || /Quota/.test(e.message)) throw e; await pause(4000); return f(); }
+    for (let k = 0; ; k++) {
+      try { return await f(); } catch (e) { if (k >= 2 || e instanceof Arret || e.cle || e.fatal || /Quota/.test(e.message)) throw e; await pause(k ? 15000 : 4000); }
+    }
   }
 
   // ---------- Bouton ----------
@@ -702,16 +790,18 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
     .carte[hidden]{display:none}
     input{width:100%;font:16px monospace;padding:12px;margin:12px 0;border:2px solid #888;border-radius:8px;background:#fff;color:#111}
     .carte button{padding:12px 18px;border-radius:8px;border:0;margin-right:8px}
+    .rang{display:flex;gap:8px;margin-bottom:10px}.rang button{flex:1;padding:12px 0;margin:0}
+    #reprendre{display:block;width:100%;margin:0 0 10px}#reprendre[hidden]{display:none}
     small{display:block;color:#666;margin-top:10px}
   </style>
   <div id="bas"><span></span><button id="fr">FR</button></div>
   <div id="cle" class="carte" hidden><b>Colle ta clé Gemini ici</b>
     <input type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Clé de aistudio.google.com">
     <button id="ok">Enregistrer</button><button id="non">Annuler</button>
-    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 4.0</small></div>
+    <small>Elle reste dans Violentmonkey, sur ton téléphone. Version 4.1</small></div>
   <div id="serie" class="carte" hidden><b>Préparer des chapitres à l'avance</b><br>À partir de :
     <select id="depart"></select>
-    <button class="prep" id="p3">3</button><button class="prep" id="p5">5</button><button class="prep" id="p10">10</button><button id="fermer">Fermer</button>
+    <button class="prep" id="reprendre" hidden></button><div class="rang"><button class="prep" id="p5">5</button><button class="prep" id="p10">10</button><button class="prep" id="p20">20</button><button class="prep" id="p30">30</button><button class="prep" id="p50">50</button></div><button id="fermer">Fermer</button>
     <small>Garde cet onglet ouvert pendant la préparation. <span2 id="infoquota"></span2></small></div>`;
   const $ = q => ombre.querySelector(q);
   const bouton = $('#fr'), bulle = $('span'), panneau = $('#cle'), champ = $('input'), serie = $('#serie'), depart = $('#depart');
@@ -746,10 +836,11 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
     if (el.id === 'ok') { enregistrerCle(); return; }
     if (el.id === 'non') { panneau.hidden = true; return; }
     if (el.id === 'fermer') { serie.hidden = true; return; }
+    if (el.id === 'reprendre') { preparerFile(GM_getValue(cleFile(), [])); return; }
     if (/^p\d+$/.test(el.id)) { preparerSerie(+el.id.slice(1)); return; }
     if (el !== bouton) { if (el === bulle) etat(''); return; }
     if (!actif) { demarrer(); return; }
-    if (estSerie) { actif = false; peindre(); etat('Préparation arrêtée', 4000); return; }
+    if (estSerie) { actif = false; peindre(); GM_setValue('stop:' + cleFile(), true); etat('Préparation arrêtée. Touche FR pour la reprendre.', 6000); return; }
     vf = !vf; peindre(); pages.forEach(afficher);
     etat(vf ? 'Français' : 'Original', 1500);
     if (vf) lancer();
@@ -760,8 +851,16 @@ Réponds uniquement par un tableau JSON avec une entrée par numéro demandé : 
   GM_registerMenuCommand('Quota Gemini du jour', () => etat(`Demandes du jour : ${quota.resume()}. Remise à zéro à ${quota.retour()}.`));
   GM_registerMenuCommand('Retraduire ce chapitre', async () => { GM_setValue('m:' + location.pathname, undefined); await stock.effacer(location.pathname); location.reload(); });
 
+  GM_registerMenuCommand('Effacer tous les chapitres préparés', async () => { for (const c of await stock.prets() || []) await stock.effacer(c); etat('Chapitres effacés du téléphone', 4000); });
+
   function installer() {
     document.body.appendChild(hote);
+    // préparation interrompue par la fermeture de l'onglet : elle reprend seule (pas si tu l'as arrêtée toi-même)
+    const reprendre = () => {
+      if (actif || !serie.hidden || !GM_getValue(cleFile(), null) || GM_getValue('stop:' + cleFile(), false) || !GM_getValue('cle', '')) return;
+      if (autreOnglet()) setTimeout(reprendre, 8000); else preparerFile(GM_getValue(cleFile(), []));
+    };
+    if (estSerie) reprendre();
     if (estChapitre && GM_getValue('auto', false) && GM_getValue('cle', '')) demarrer();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installer); else installer();
